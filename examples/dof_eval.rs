@@ -2,7 +2,9 @@
 //!
 //! - `DOF_SCENE`: `portrait` (a subject in focus between things near and far, by day, the default)
 //!   `night` (the same, dark, before many small bright lights), or `plain` (by day, without the
-//!   checks, which shows whether edges are smooth by themselves).
+//!   checks, which shows whether edges are smooth by themselves). `courtyard` and
+//!   `courtyard_night` are less artificial: flight helmets in Sponza, by day, and by night under
+//!   strings of lights, with ambient occlusion, contact shadows and reflections. They need `report/fetch_assets.py` run first.
 //! - `DOF_IMPL`: `new` (this crate, the default), `old` (Bevy's, in its bokeh mode), `off`, or
 //!   `truth`: the average of `DOF_LENS` views (256 by default) from points across the lens.
 //! - `DOF_OUT=name`: renders offscreen without a window, saves `out/<name>.hdr16` and exits. That is
@@ -11,6 +13,8 @@
 //!   implementation, up and down move the focus, left and right change the f-number.
 //! - `DOF_SIZE=WxH`: the offscreen size, 1280x720 by default.
 //! - `DOF_FRAMES=n`: saves n frames in a row, as `<name>-0`, `<name>-1` and so on.
+//! - `DOF_ORBIT=1`: over those frames, the camera swings to both sides around what is in focus.
+//!   `DOF_DOLLY=1`: it moves toward it, and the focus follows (with this crate's depth of field).
 //! - `DOF_TAA=1`: temporal antialiasing. `DOF_MSAA=1`: 4x MSAA.
 //! - `DOF_FSTOP`, `DOF_FOCUS`, `DOF_BLADES`, `DOF_SAMPLES`, `DOF_MAX_BLUR`: settings.
 //! - `DOF_TIMING=1`: renders offscreen without saving, and logs the GPU time of depth of field every
@@ -24,6 +28,10 @@ use bevy::{
     core_pipeline::tonemapping::Tonemapping,
     image::{ImageAddressMode, ImageFilterMode, ImageSampler, ImageSamplerDescriptor},
     math::Vec3A,
+    pbr::{
+        ContactShadows, DefaultOpaqueRendererMethod, ScreenSpaceAmbientOcclusion,
+        ScreenSpaceReflections,
+    },
     post_process::dof as builtin,
     prelude::*,
     render::{
@@ -106,20 +114,45 @@ fn main() {
     let mut app = App::new();
     app.add_plugins((plugins, DepthOfFieldPlugin))
         .insert_resource(implementation)
+        .init_resource::<Loading>()
         .insert_resource(ClearColor(Color::BLACK))
         .insert_resource(GlobalAmbientLight::NONE)
         .add_systems(Startup, setup);
+    if in_courtyard() {
+        app.insert_resource(DefaultOpaqueRendererMethod::deferred())
+            .add_systems(Update, polish_floor);
+    }
     if offscreen {
-        app.add_systems(Update, (move_over_lens, capture));
+        app.add_systems(
+            Update,
+            (move_camera, move_over_lens, capture).run_if(loaded),
+        );
     } else {
         app.add_systems(Update, controls);
     }
     app.run();
 }
 
+/// Whether the scene is one of those in Sponza.
+fn in_courtyard() -> bool {
+    std::env::var("DOF_SCENE").is_ok_and(|s| s.starts_with("courtyard"))
+}
+
+/// What has to load before the first frame counts.
+#[derive(Resource, Default)]
+struct Loading(Vec<UntypedHandle>);
+
+fn loaded(loading: Res<Loading>, assets: Res<AssetServer>) -> bool {
+    loading
+        .0
+        .iter()
+        .all(|asset| assets.is_loaded_with_dependencies(asset))
+}
+
 fn lens() -> DepthOfField {
+    let focus = if in_courtyard() { 2.6 } else { 4.0 };
     DepthOfField {
-        focal_distance: setting("DOF_FOCUS").unwrap_or(4.0),
+        focal_distance: setting("DOF_FOCUS").unwrap_or(focus),
         aperture_f_stops: setting("DOF_FSTOP").unwrap_or(1.4),
         sensor_height: SENSOR_HEIGHT,
         blades: setting("DOF_BLADES").unwrap_or(0),
@@ -148,6 +181,8 @@ fn setup(
     mut images: ResMut<Assets<Image>>,
     implementation: Res<Impl>,
     windows: Query<&Window>,
+    assets: Res<AssetServer>,
+    mut loading: ResMut<Loading>,
 ) {
     let night = std::env::var("DOF_SCENE").is_ok_and(|s| s == "night");
     let (width, height) = std::env::var("DOF_SIZE")
@@ -185,6 +220,7 @@ fn setup(
         }
         _ => {}
     }
+    let camera_entity = camera.id();
     if windows.is_empty() {
         let mut image = Image::new_fill(
             Extent3d {
@@ -203,6 +239,18 @@ fn setup(
         let image = images.add(image);
         camera.insert((RenderTarget::Image(image.clone().into()), Tonemapping::None));
         commands.insert_resource(Offscreen(image));
+    }
+
+    if in_courtyard() {
+        courtyard(
+            &mut commands,
+            camera_entity,
+            &mut meshes,
+            &mut materials,
+            &assets,
+            &mut loading,
+        );
+        return;
     }
 
     let checks = |images: &mut Assets<Image>, dark: u8, light: u8| {
@@ -353,6 +401,7 @@ fn setup(
         DirectionalLight {
             illuminance: if night { 400.0 } else { 9000.0 },
             shadow_maps_enabled: true,
+            contact_shadows_enabled: in_courtyard(),
             ..default()
         },
         Transform::from_xyz(-3.0, 5.0, 4.0).looking_at(Vec3::ZERO, Vec3::Y),
@@ -363,7 +412,145 @@ fn setup(
     });
 }
 
+/// Flight helmets in Sponza, by day, or by night under strings of lights.
+fn courtyard(
+    commands: &mut Commands,
+    camera: Entity,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    assets: &AssetServer,
+    loading: &mut Loading,
+) {
+    let night = std::env::var("DOF_SCENE").is_ok_and(|s| s.ends_with("night"));
+    let sponza = assets.load(GltfAssetLabel::Scene(0).from_asset("models/Sponza/Sponza.gltf"));
+    let helmet =
+        assets.load(GltfAssetLabel::Scene(0).from_asset("models/FlightHelmet/FlightHelmet.gltf"));
+    let diffuse_map = assets.load("environment_maps/pisa_diffuse_rgb9e5_zstd.ktx2");
+    let specular_map = assets.load("environment_maps/pisa_specular_rgb9e5_zstd.ktx2");
+    loading.0 = vec![
+        sponza.clone().untyped(),
+        helmet.clone().untyped(),
+        diffuse_map.clone().untyped(),
+        specular_map.clone().untyped(),
+    ];
+
+    commands.entity(camera).insert((
+        EnvironmentMapLight {
+            diffuse_map,
+            specular_map,
+            intensity: if night { 160.0 } else { 1800.0 },
+            ..default()
+        },
+        ScreenSpaceAmbientOcclusion::default(),
+        ContactShadows::default(),
+        ScreenSpaceReflections {
+            min_perceptual_roughness: 0.0..0.0,
+            ..default()
+        },
+    ));
+    commands.spawn(WorldAssetRoot(sponza));
+    // One in focus, one nearer and one farther.
+    let plinth = meshes.add(Cylinder::new(0.17, 1.0).mesh().resolution(64));
+    let stone = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.75, 0.7, 0.62),
+        perceptual_roughness: 0.7,
+        ..default()
+    });
+    for (x, z, turn) in [(2.4, -0.2, 1.3), (3.6, 0.13, 1.9), (-0.2, -0.95, 1.4)] {
+        commands.spawn((
+            WorldAssetRoot(helmet.clone()),
+            Transform::from_xyz(x, 1.0, z).with_rotation(Quat::from_rotation_y(turn)),
+        ));
+        commands.spawn((
+            Mesh3d(plinth.clone()),
+            MeshMaterial3d(stone.clone()),
+            Transform::from_xyz(x, 0.5, z),
+        ));
+    }
+
+    if !night {
+        commands.spawn((
+            DirectionalLight {
+                illuminance: 20_000.0,
+                shadow_maps_enabled: true,
+                contact_shadows_enabled: in_courtyard(),
+                ..default()
+            },
+            Transform::default().looking_to(Vec3::new(-0.45, -1.0, 0.1), Vec3::Y),
+        ));
+        return;
+    }
+    let bulb = meshes.add(Sphere::new(0.02).mesh().ico(3).unwrap());
+    let colors = [(1.0, 0.55, 0.2), (1.0, 0.7, 0.35), (1.0, 0.45, 0.15)].map(|(r, g, b)| {
+        materials.add(StandardMaterial {
+            base_color: Color::BLACK,
+            emissive: LinearRgba::rgb(r, g, b) * 50.0,
+            ..default()
+        })
+    });
+    // Strings of lights across the courtyard, hanging lowest at their middle.
+    for string in 0..7 {
+        let x = 0.5 - 1.3 * string as f32;
+        for i in 0..17 {
+            let across = i as f32 / 8.0 - 1.0;
+            let y = 1.75 + 0.5 * across * across + 0.12 * (string % 3) as f32;
+            let at = Vec3::new(x + 0.4 * across, y, -0.25 + 1.9 * across);
+            commands.spawn((
+                Mesh3d(bulb.clone()),
+                MeshMaterial3d(colors[(i + string) % 3].clone()),
+                Transform::from_translation(at),
+            ));
+        }
+        commands.spawn((
+            PointLight {
+                color: Color::srgb(1.0, 0.7, 0.4),
+                intensity: 40_000.0,
+                range: 8.0,
+                // The nearest ones light what is in focus. Shadows are slow in software.
+                shadow_maps_enabled: string < 3,
+                contact_shadows_enabled: true,
+                ..default()
+            },
+            Transform::from_xyz(x, 1.6, -0.25),
+        ));
+    }
+    // A key light on the subject.
+    commands.spawn((
+        PointLight {
+            color: Color::srgb(1.0, 0.8, 0.6),
+            intensity: 350_000.0,
+            range: 6.0,
+            shadow_maps_enabled: true,
+            contact_shadows_enabled: in_courtyard(),
+            ..default()
+        },
+        Transform::from_xyz(4.6, 2.2, -1.3),
+    ));
+}
+
+/// Gives Sponza's floor a polish, which reflects.
+fn polish_floor(
+    mut added: Query<(&Mesh3d, &mut MeshMaterial3d<StandardMaterial>), Added<Mesh3d>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+) {
+    for (mesh, mut material) in &mut added {
+        let label = Handle::path(&mesh.0).and_then(|path| path.label());
+        if !matches!(label, Some("Mesh0/Primitive45" | "Mesh0/Primitive46")) {
+            continue;
+        }
+        let polished = StandardMaterial {
+            perceptual_roughness: 0.15,
+            metallic_roughness_texture: None,
+            ..materials.get(&material.0).unwrap().clone()
+        };
+        material.0 = materials.add(polished);
+    }
+}
+
 fn view_from() -> Transform {
+    if in_courtyard() {
+        return Transform::from_xyz(5.0, 1.5, -0.2).looking_at(Vec3::new(2.4, 1.4, -0.2), Vec3::Y);
+    }
     Transform::from_xyz(0.0, 0.6, 4.0).looking_at(Vec3::new(0.0, 0.38, 0.0), Vec3::Y)
 }
 
@@ -421,6 +608,32 @@ impl CameraProjection for OffCenter {
     }
     fn get_frustum_corners(&self, near: f32, far: f32) -> [Vec3A; 8] {
         self.base.get_frustum_corners(near, far)
+    }
+}
+
+/// Moves the camera over the frames that are saved: around what is in focus, or toward it.
+fn move_camera(
+    camera: Single<(&mut Transform, Option<&mut DepthOfField>), With<Camera3d>>,
+    mut frame: Local<i32>,
+) {
+    let count: f32 = setting("DOF_FRAMES").unwrap_or(1.0);
+    let done = (*frame - WARM_UP as i32) as f32 / count;
+    *frame += 1;
+    let mut from = view_from();
+    let focus = lens().focal_distance;
+    let subject = from.translation + from.forward() * focus;
+    let (mut transform, depth_of_field) = camera.into_inner();
+    if flag("DOF_ORBIT") {
+        let angle = 8.0_f32.to_radians() * (2.0 * PI * done).sin();
+        from.rotate_around(subject, Quat::from_rotation_y(angle));
+        *transform = from;
+    } else if flag("DOF_DOLLY") {
+        let distance = focus * 1.5_f32.lerp(0.7, EaseFunction::SmoothStep.sample_clamped(done));
+        from.translation = subject - from.forward() * distance;
+        *transform = from;
+        if let Some(mut depth_of_field) = depth_of_field {
+            depth_of_field.focal_distance = distance;
+        }
     }
 }
 

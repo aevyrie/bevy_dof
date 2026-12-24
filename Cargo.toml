@@ -14,6 +14,8 @@ wgpu = { version = "30", default-features = false, optional = true }
 
 [dev-dependencies]
 half = "2"
+# For Sponza's JPEG textures, and less noisy reflections.
+bevy = { git = "https://github.com/bevyengine/bevy", rev = "277894e176939340d808f8e277536874b20c7229", features = ["jpeg", "bluenoise_texture"] }
 
 [features]
 # Logs the GPU time of depth of field, this one's or Bevy's.
