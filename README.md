@@ -37,22 +37,22 @@ It runs at the end of `EarlyPostProcess`: after temporal antialiasing, and befor
 
 ## Results
 
-The ground truth is the average of 256 views from points across the lens, each a full render. Errors are the root mean
+The ground truth is the average of 256 views from points across the lens (2048 for `night`), each a full render. Errors are the root mean
 square difference of the tonemapped images, on a scale of 0 to 255, at 1280x720 with 48 samples. The worst tenth is over
 the tenth of the image's 16x16 blocks with the most error.
 
 | Scene | This crate | Worst tenth | Bevy (bokeh) | Worst tenth |
 |---|---|---|---|---|
 | `portrait` | 3.9 | 10.1 | 7.8 | 22.3 |
-| `portrait`, with TAA | 5.8 | 14.5 | 8.5 | 22.1 |
-| `night` | 12.0 | 37.7 | 12.7 | 39.7 |
+| `portrait`, with TAA | 5.6 | 14.0 | 8.5 | 22.1 |
+| `night` | 7.1 | 22.3 | 12.2 | 38.1 |
 
 These were rendered with a software Vulkan driver (llvmpipe), whose timings say nothing about a GPU's.
 
 ## Limitations
 
-- Small bright lights make discs with softer edges than they should have, about 8% too bright in total in `night`, and
-  grainy when the blur is large. Engines draw the brightest as sprites instead, which this doesn't do yet.
+- Small bright things are each drawn as an image of the aperture, up to 32768 half size pixels of them. Past that, the
+  rest are sampled like everything else, which is grainy. What many of them cost on a GPU hasn't been measured.
 - What a blurred thing in the foreground hides is guessed from what is around it. So that no line shows at its edge, the
   background just outside the edge fades to the guess too, and loses some detail there.
 - With temporal antialiasing, a pixel or two of the background around things in focus stays sharp. The depth buffer moves

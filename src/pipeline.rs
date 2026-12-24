@@ -4,14 +4,16 @@ use bevy::{
     prelude::*,
     render::{
         render_resource::{
-            BindGroupLayoutDescriptor, BindGroupLayoutEntries, CachedComputePipelineId,
-            CachedRenderPipelineId, ColorTargetState, ColorWrites, ComputePipelineDescriptor,
-            FilterMode, FragmentState, PipelineCache, RenderPipelineDescriptor, Sampler,
+            BindGroupLayoutDescriptor, BindGroupLayoutEntries, BlendComponent, BlendFactor,
+            BlendOperation, BlendState, CachedComputePipelineId, CachedRenderPipelineId,
+            ColorTargetState, ColorWrites, ComputePipelineDescriptor, FilterMode, FragmentState,
+            PipelineCache, PrimitiveState, PrimitiveTopology, RenderPipelineDescriptor, Sampler,
             SamplerBindingType, SamplerDescriptor, ShaderStages, StorageTextureAccess,
-            TextureFormat, TextureSampleType,
+            TextureFormat, TextureSampleType, VertexState,
             binding_types::{
-                sampler, texture_2d, texture_depth_2d, texture_depth_2d_multisampled,
-                texture_storage_2d, uniform_buffer,
+                sampler, storage_buffer_read_only_sized, storage_buffer_sized, texture_2d,
+                texture_depth_2d, texture_depth_2d_multisampled, texture_storage_2d,
+                uniform_buffer,
             },
         },
         renderer::RenderDevice,
@@ -27,7 +29,9 @@ pub struct DepthOfFieldPipeline {
     /// Without and with MSAA, whose depth textures bind differently.
     prepare_layouts: [BindGroupLayoutDescriptor; 2],
     pub(crate) dilate_layout: BindGroupLayoutDescriptor,
+    pub(crate) find_lights_layout: BindGroupLayoutDescriptor,
     pub(crate) gather_layout: BindGroupLayoutDescriptor,
+    pub(crate) draw_lights_layout: BindGroupLayoutDescriptor,
     pub(crate) smooth_layout: BindGroupLayoutDescriptor,
     /// Without and with MSAA.
     composite_layouts: [BindGroupLayoutDescriptor; 2],
@@ -85,6 +89,30 @@ pub(crate) fn init_pipeline(
                 ((0, settings()), (1, image()), (4, image()), (9, written())),
             ),
         ),
+        find_lights_layout: BindGroupLayoutDescriptor::new(
+            "dof_find_lights_layout",
+            &BindGroupLayoutEntries::with_indices(
+                ShaderStages::COMPUTE,
+                (
+                    (0, settings()),
+                    (3, image()),
+                    (8, written()),
+                    (11, storage_buffer_sized(false, None)),
+                    (12, storage_buffer_sized(false, None)),
+                ),
+            ),
+        ),
+        draw_lights_layout: BindGroupLayoutDescriptor::new(
+            "dof_draw_lights_layout",
+            &BindGroupLayoutEntries::with_indices(
+                ShaderStages::VERTEX_FRAGMENT,
+                (
+                    (0, settings()),
+                    (3, image()),
+                    (13, storage_buffer_read_only_sized(false, None)),
+                ),
+            ),
+        ),
         gather_layout: BindGroupLayoutDescriptor::new(
             "dof_gather_layout",
             &BindGroupLayoutEntries::with_indices(
@@ -138,8 +166,10 @@ pub struct DepthOfFieldPipelines {
     pub(crate) multisampled: bool,
     pub(crate) prepare: CachedComputePipelineId,
     pub(crate) dilate: CachedComputePipelineId,
+    pub(crate) find_lights: CachedComputePipelineId,
     pub(crate) gather: CachedRenderPipelineId,
     pub(crate) smooth: CachedRenderPipelineId,
+    pub(crate) draw_lights: CachedRenderPipelineId,
     pub(crate) composite: CachedRenderPipelineId,
 }
 
@@ -212,8 +242,47 @@ impl DepthOfFieldPipeline {
                 ..default()
             })
         };
+        let added = BlendComponent {
+            src_factor: BlendFactor::One,
+            dst_factor: BlendFactor::One,
+            operation: BlendOperation::Add,
+        };
+        let draw_lights = cache.queue_render_pipeline(RenderPipelineDescriptor {
+            label: Some("dof_draw_lights".into()),
+            layout: vec![self.draw_lights_layout.clone()],
+            vertex: VertexState {
+                shader: self.shader.clone(),
+                shader_defs: shader_defs.clone(),
+                entry_point: Some("light_vertex".into()),
+                ..default()
+            },
+            primitive: PrimitiveState {
+                topology: PrimitiveTopology::TriangleStrip,
+                ..default()
+            },
+            fragment: Some(FragmentState {
+                shader: self.shader.clone(),
+                shader_defs: shader_defs.clone(),
+                entry_point: Some("draw_light".into()),
+                targets: vec![
+                    Some(ColorTargetState {
+                        format: FORMAT,
+                        blend: Some(BlendState {
+                            color: added,
+                            alpha: added,
+                        }),
+                        write_mask: ColorWrites::ALL,
+                    });
+                    2
+                ],
+                ..default()
+            }),
+            ..default()
+        });
         DepthOfFieldPipelines {
             multisampled,
+            draw_lights,
+            find_lights: compute("find_lights", &self.find_lights_layout),
             prepare: compute("prepare", self.prepare_layout(multisampled)),
             dilate: compute("dilate", &self.dilate_layout),
             gather: draw(

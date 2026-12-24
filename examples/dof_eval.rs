@@ -174,6 +174,7 @@ fn builtin_lens(lens: &DepthOfField, width: f32) -> builtin::DepthOfField {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn setup(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,

@@ -23,11 +23,12 @@ use bevy::{
             UniformComponentPlugin,
         },
         render_resource::{
-            BindGroupEntries, ComputePassDescriptor, Extent3d, LoadOp, Operations, PipelineCache,
+            BindGroupEntries, Buffer, BufferDescriptor, BufferInitDescriptor, BufferUsages,
+            ComputePassDescriptor, Extent3d, LoadOp, Operations, PipelineCache,
             RenderPassColorAttachment, RenderPassDescriptor, ShaderType, StoreOp,
             TextureDescriptor, TextureDimension, TextureFormat, TextureUsages, TextureView,
         },
-        renderer::{RenderContext, RenderDevice, ViewQuery},
+        renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery},
         sync_component::SyncComponent,
         texture::{CachedTexture, TextureCache},
         view::{ViewDepthStencilTexture, ViewTarget, prepare_view_targets},
@@ -181,6 +182,7 @@ impl SyncComponent<RenderApp> for DepthOfField {
         DepthOfFieldUniform,
         DepthOfFieldPipelines,
         DepthOfFieldTextures,
+        DepthOfFieldLights,
     );
 }
 
@@ -196,11 +198,24 @@ impl ExtractComponent<RenderApp> for DepthOfField {
     }
 }
 
+/// The most half size pixels drawn as lights. Each is 32 bytes.
+const MOST_LIGHTS: u64 = 32768;
+
+/// The small bright things that `find_lights` in the shader found, and the arguments to draw them.
+#[doc(hidden)]
+#[derive(Component)]
+pub struct DepthOfFieldLights {
+    lights: Buffer,
+    draw_arguments: Buffer,
+}
+
 /// The textures between the passes.
 #[doc(hidden)]
 #[derive(Component)]
 pub struct DepthOfFieldTextures {
     half_image: CachedTexture,
+    /// Without the lights that are drawn separately.
+    without_lights: CachedTexture,
     tiles: CachedTexture,
     dilated_tiles: CachedTexture,
     /// The background, the foreground and how much is guessed, from the gather, and again once
@@ -230,7 +245,7 @@ impl Plugin for DepthOfFieldPlugin {
                 Render,
                 (
                     pipeline::prepare_pipelines.in_set(RenderSystems::Prepare),
-                    (make_depth_readable, prepare_textures)
+                    (make_depth_readable, prepare_textures, prepare_lights)
                         .after(prepare_view_targets)
                         .in_set(RenderSystems::PrepareViews)
                         .ambiguous_with_all(),
@@ -290,6 +305,7 @@ fn prepare_textures(
         );
         commands.entity(entity).insert(DepthOfFieldTextures {
             half_image: texture("dof_half_image", FORMAT, half_size, written),
+            without_lights: texture("dof_without_lights", FORMAT, half_size, written),
             tiles: texture("dof_tiles", FORMAT, tiles, written),
             dilated_tiles: texture("dof_dilated_tiles", FORMAT, tiles, written),
             layers: [
@@ -303,6 +319,36 @@ fn prepare_textures(
                 texture("dof_smoothed_guessed", GUESSED_FORMAT, half_size, drawn),
             ],
             half_size,
+        });
+    }
+}
+
+fn prepare_lights(
+    mut commands: Commands,
+    device: Res<RenderDevice>,
+    queue: Res<RenderQueue>,
+    views: Query<(Entity, Option<&DepthOfFieldLights>), With<DepthOfFieldUniform>>,
+) {
+    for (entity, lights) in &views {
+        // Four corners each, and none found yet.
+        let nothing = [4u32, 0, 0, 0];
+        let nothing: &[u8] = &nothing.map(u32::to_ne_bytes).concat();
+        if let Some(lights) = lights {
+            queue.write_buffer(&lights.draw_arguments, 0, nothing);
+            continue;
+        }
+        commands.entity(entity).insert(DepthOfFieldLights {
+            lights: device.create_buffer(&BufferDescriptor {
+                label: Some("dof_lights"),
+                size: MOST_LIGHTS * 32,
+                usage: BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            }),
+            draw_arguments: device.create_buffer_with_data(&BufferInitDescriptor {
+                label: Some("dof_draw_arguments"),
+                contents: nothing,
+                usage: BufferUsages::STORAGE | BufferUsages::INDIRECT | BufferUsages::COPY_DST,
+            }),
         });
     }
 }
@@ -326,6 +372,7 @@ pub fn depth_of_field(
         &ViewDepthStencilTexture,
         &DepthOfFieldPipelines,
         &DepthOfFieldTextures,
+        &DepthOfFieldLights,
         &DynamicUniformIndex<DepthOfFieldUniform>,
     )>,
     pipeline: Res<DepthOfFieldPipeline>,
@@ -333,22 +380,26 @@ pub fn depth_of_field(
     uniforms: Res<ComponentUniforms<DepthOfFieldUniform>>,
     mut ctx: RenderContext,
 ) {
-    let (target, depth, pipelines, textures, uniform_index) = view.into_inner();
+    let (target, depth, pipelines, textures, lights, uniform_index) = view.into_inner();
     let (
         Some(depth),
         Some(settings),
         Some(prepare),
         Some(dilate),
+        Some(find_lights),
         Some(gather),
         Some(smooth),
+        Some(draw_lights),
         Some(composite),
     ) = (
         depth.attachment.depth_stencil_views().depth_only_view(),
         uniforms.uniforms().binding(),
         pipeline_cache.get_compute_pipeline(pipelines.prepare),
         pipeline_cache.get_compute_pipeline(pipelines.dilate),
+        pipeline_cache.get_compute_pipeline(pipelines.find_lights),
         pipeline_cache.get_render_pipeline(pipelines.gather),
         pipeline_cache.get_render_pipeline(pipelines.smooth),
+        pipeline_cache.get_render_pipeline(pipelines.draw_lights),
         pipeline_cache.get_render_pipeline(pipelines.composite),
     )
     else {
@@ -359,6 +410,7 @@ pub fn depth_of_field(
     let post_process = target.post_process_write();
     let source = post_process.source;
     let half_image = &textures.half_image.default_view;
+    let without_lights = &textures.without_lights.default_view;
     let tiles = &textures.tiles.default_view;
     let dilated = &textures.dilated_tiles.default_view;
     let [background, foreground, guessed] = textures.layers.each_ref().map(|t| &t.default_view);
@@ -390,7 +442,27 @@ pub fn depth_of_field(
     let gather_group = device.create_bind_group(
         "dof_gather",
         &layout(&pipeline.gather_layout),
-        &BindGroupEntries::with_indices(((0, settings.clone()), (3, half_image), (4, dilated))),
+        &BindGroupEntries::with_indices(((0, settings.clone()), (3, without_lights), (4, dilated))),
+    );
+    let find_lights_group = device.create_bind_group(
+        "dof_find_lights",
+        &layout(&pipeline.find_lights_layout),
+        &BindGroupEntries::with_indices((
+            (0, settings.clone()),
+            (3, half_image),
+            (8, without_lights),
+            (11, lights.lights.as_entire_binding()),
+            (12, lights.draw_arguments.as_entire_binding()),
+        )),
+    );
+    let draw_lights_group = device.create_bind_group(
+        "dof_draw_lights",
+        &layout(&pipeline.draw_lights_layout),
+        &BindGroupEntries::with_indices((
+            (0, settings.clone()),
+            (3, half_image),
+            (13, lights.lights.as_entire_binding()),
+        )),
     );
     let smooth_group = device.create_bind_group(
         "dof_smooth",
@@ -434,6 +506,9 @@ pub fn depth_of_field(
         pass.set_pipeline(dilate);
         pass.set_bind_group(0, &dilate_group, &offset);
         pass.dispatch_workgroups(groups.x.div_ceil(8), groups.y.div_ceil(8), 1);
+        pass.set_pipeline(find_lights);
+        pass.set_bind_group(0, &find_lights_group, &offset);
+        pass.dispatch_workgroups(groups.x, groups.y, 1);
     }
     let layers = [
         drawn_to(background),
@@ -445,6 +520,13 @@ pub fn depth_of_field(
         drawn_to(smooth_foreground),
         drawn_to(smooth_guessed),
     ];
+    // Over what is there.
+    let lit = [smooth_background, smooth_foreground].map(|view| {
+        drawn_to(view).map(|mut attachment| {
+            attachment.ops.load = LoadOp::Load;
+            attachment
+        })
+    });
     let image = [drawn_to(post_process.destination)];
     for (label, pipeline, targets, group, offset) in [
         (
@@ -455,6 +537,13 @@ pub fn depth_of_field(
             &offset[..],
         ),
         ("dof_smooth", smooth, &smoothed[..], &smooth_group, &[]),
+        (
+            "dof_draw_lights",
+            draw_lights,
+            &lit[..],
+            &draw_lights_group,
+            &offset[..],
+        ),
         (
             "dof_composite",
             composite,
@@ -473,7 +562,11 @@ pub fn depth_of_field(
         });
         pass.set_render_pipeline(pipeline);
         pass.set_bind_group(0, group, offset);
-        pass.draw(0..3, 0..1);
+        if label == "dof_draw_lights" {
+            pass.draw_indirect(&lights.draw_arguments, 0);
+        } else {
+            pass.draw(0..3, 0..1);
+        }
     }
     time_span.end(ctx.command_encoder());
 }

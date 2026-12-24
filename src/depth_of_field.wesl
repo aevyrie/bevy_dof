@@ -5,11 +5,14 @@
 //! 1. `prepare` shrinks the image to half size with each pixel's blur radius, and finds the largest
 //!    radii in each tile.
 //! 2. `dilate` finds the largest radii that reach each tile from the tiles around it.
-//! 3. `gather` makes two layers. The background is everything in focus or beyond, continued behind
+//! 3. `find_lights` takes small bright things out of the image: the gather's few samples would hit
+//!    them in some pixels and miss them in others.
+//! 4. `gather` makes two layers. The background is everything in focus or beyond, continued behind
 //!    blurred things in the foreground. The foreground is everything nearer than the focus, with
 //!    how much of each pixel it covers.
-//! 4. `smooth_layers` averages out the gather's noise.
-//! 5. `composite` puts the foreground over the background at full size. What is in focus is left
+//! 5. `smooth_layers` averages out the gather's noise.
+//! 6. `draw_light` adds the small bright things to the layers, each as an image of the aperture.
+//! 7. `composite` puts the foreground over the background at full size. What is in focus is left
 //!    alone, and what is almost in focus is blurred here, at full resolution.
 //!
 //! A blur radius is in pixels of the half size image, and signed: negative nearer than the focus,
@@ -93,6 +96,22 @@ fn max_radius(full_size: vec2<i32>) -> f32 {
 fn finite(color: vec3<f32>) -> vec3<f32> {
     return clamp(color, vec3(0.0), vec3(65000.0));
 }
+
+/// A half size pixel of something small and bright.
+struct Light {
+    /// How much brighter it is than what is around it.
+    color: vec3<f32>,
+    radius: f32,
+    position: vec2<f32>,
+}
+
+@if(COMPUTE)
+@group(0) @binding(11) var<storage, read_write> found_lights: array<Light>;
+/// The arguments of the draw of the lights, the second of which is how many there are.
+@if(COMPUTE)
+@group(0) @binding(12) var<storage, read_write> draw_arguments: array<atomic<u32>, 4>;
+@if(!COMPUTE)
+@group(0) @binding(13) var<storage, read> lights: array<Light>;
 
 @if(COMPUTE)
 var<workgroup> radii: array<f32, 64>;
@@ -205,6 +224,106 @@ struct Layers {
     /// How much of the background here is a guess from around it: all of it behind something
     /// blurred, and less and less with distance outside its edge. See `continue_background`.
     @location(2) guessed: f32,
+}
+
+fn luminance(color: vec3<f32>) -> f32 {
+    return dot(color, vec3(0.2126, 0.7152, 0.0722));
+}
+
+@if(COMPUTE)
+@compute @workgroup_size(8, 8, 1)
+fn find_lights(@builtin(global_invocation_id) id: vec3<u32>) {
+    let size = vec2<i32>(textureDimensions(half_image));
+    let pixel = vec2<i32>(id.xy);
+    if any(pixel >= size) {
+        return;
+    }
+    let center = textureLoad(half_image, pixel, 0);
+    var kept = center.rgb;
+    let large_enough = smoothstep(2.0, 3.0, abs(center.a));
+    if large_enough > 0.0 {
+        // What is around it, half a blur radius away. That is further than the gather's samples are
+        // apart, so anything small enough to give noise is well inside. This doesn't count other
+        // bright things much, or things blurred differently unless there is nothing else.
+        let apart = max(abs(center.a) * 0.5, 3.0);
+        var sum = vec4(center.rgb, 1.0) * 1e-6;
+        for (var i = 0; i < 8; i++) {
+            let angle = f32(i) * PI / 4.0;
+            let offset = vec2<i32>(round(vec2(cos(angle), sin(angle)) * apart));
+            let s = textureLoad(half_image, clamp(pixel + offset, vec2(0), size - 1), 0);
+            let alike = saturate(1.5 - abs(s.a - center.a) / abs(center.a)) + 0.05;
+            let bright = luminance(s.rgb);
+            sum += vec4(s.rgb, 1.0) * alike / (1.0 + bright * bright);
+        }
+        let around = sum.rgb / sum.a;
+        let excess = max(center.rgb - around, vec3(0.0));
+        let contrast = luminance(excess) / (luminance(around) + 0.02);
+        let share = large_enough * smoothstep(1.0, 3.0, contrast);
+        if share > 0.0 {
+            let index = atomicAdd(&draw_arguments[1], 1u);
+            if index < arrayLength(&found_lights) {
+                let light = excess * share;
+                kept -= light;
+                found_lights[index] = Light(light, center.a, vec2<f32>(pixel) + 0.5);
+            } else {
+                // No room: leave it to the gather.
+                atomicSub(&draw_arguments[1], 1u);
+            }
+        }
+    }
+    textureStore(half_image_out, pixel, vec4(kept, center.a));
+}
+
+@if(!COMPUTE)
+struct LightVertex {
+    @builtin(position) position: vec4<f32>,
+    @location(0) from_center: vec2<f32>,
+    @location(1) @interpolate(flat) index: u32,
+}
+
+@if(!COMPUTE)
+@vertex
+fn light_vertex(
+    @builtin(vertex_index) corner: u32,
+    @builtin(instance_index) index: u32,
+) -> LightVertex {
+    let light = lights[index];
+    // The corners of the widest aperture, a triangle, are 1.56 times as far as a circle's edge.
+    let reach = abs(light.radius) * select(1.0, 1.56, settings.blades >= 3u) + 1.0;
+    var out: LightVertex;
+    out.index = index;
+    out.from_center = (vec2(f32(corner & 1u), f32(corner >> 1u)) * 2.0 - 1.0) * reach;
+    let uv = (light.position + out.from_center) / vec2<f32>(textureDimensions(half_image));
+    out.position = vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
+    return out;
+}
+
+@if(!COMPUTE)
+struct LitLayers {
+    @location(0) background: vec4<f32>,
+    @location(1) foreground: vec4<f32>,
+}
+
+/// Draws a light as an image of the aperture, added to its layer.
+@if(!COMPUTE)
+@fragment
+fn draw_light(in: LightVertex) -> LitLayers {
+    let light = lights[in.index];
+    let radius = abs(light.radius);
+    let beyond = light.radius > 0.0;
+    // As in `gather`: up is negative on screen, and beyond the focus the image is upside down.
+    let direction = select(in.from_center, -in.from_center, !beyond);
+    let edge = aperture_edge(atan2(-direction.y, direction.x));
+    var reach = radius;
+    if beyond {
+        // Cut off by what is in front of it, but for blurred things in the foreground, which are
+        // drawn over the whole background.
+        let own = textureLoad(half_image, vec2<i32>(in.position.xy), 0).a;
+        reach = mix(clamp(own, 0.0, radius), radius, in_foreground(own));
+    }
+    let inside = saturate(reach * edge - length(in.from_center) + 0.5) * saturate(reach);
+    let color = vec4(light.color * inside / (PI * radius * radius), 0.0);
+    return LitLayers(select(vec4(0.0), color, beyond), select(color, vec4(0.0), beyond));
 }
 
 /// What is behind the foreground isn't in the image. This guesses it, as an average of the pixels
