@@ -1,0 +1,28 @@
+[package]
+name = "bevy_dof"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+# Bevy's main branch, pinned to the same commit as bevy_lens_flare. `webgpu` only affects the web
+# build.
+bevy = { git = "https://github.com/bevyengine/bevy", rev = "277894e176939340d808f8e277536874b20c7229", features = ["webgpu"] }
+# Timestamp queries for the `timing` feature. Same version as Bevy's, so the types unify.
+wgpu = { version = "30", default-features = false, optional = true }
+
+[dev-dependencies]
+half = "2"
+
+[features]
+# Logs the GPU time of depth of field, this one's or Bevy's.
+timing = ["dep:wgpu"]
+
+[[example]]
+name = "dof_eval"
+path = "examples/dof_eval.rs"
+required-features = ["timing"]
+
+[profile.release]
+debug = "line-tables-only"

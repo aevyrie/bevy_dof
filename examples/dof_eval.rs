@@ -1,0 +1,567 @@
+//! Evaluation scenes for depth of field: this crate's, Bevy's own, and a ground truth.
+//!
+//! - `DOF_SCENE`: `portrait` (a subject in focus between things near and far, by day, the default)
+//!   or `night` (the same, dark, before many small bright lights).
+//! - `DOF_IMPL`: `new` (this crate, the default), `old` (Bevy's, in its bokeh mode), `off`, or
+//!   `truth`: the average of `DOF_LENS` views (256 by default) from points across the lens.
+//! - `DOF_OUT=name`: renders offscreen without a window, saves `out/<name>.hdr16` and exits. That is
+//!   the linear image before tonemapping: width and height as little-endian u32, then rows of RGBA
+//!   half floats. `report/compare.py` reads it. Without this, opens a window: Space switches
+//!   implementation, up and down move the focus, left and right change the f-number.
+//! - `DOF_SIZE=WxH`: the offscreen size, 1280x720 by default.
+//! - `DOF_FRAMES=n`: saves n frames in a row, as `<name>-0`, `<name>-1` and so on.
+//! - `DOF_TAA=1`: temporal antialiasing. `DOF_MSAA=1`: 4x MSAA.
+//! - `DOF_FSTOP`, `DOF_FOCUS`, `DOF_BLADES`, `DOF_SAMPLES`, `DOF_MAX_BLUR`: settings.
+//! - `DOF_TIMING=1`: renders offscreen without saving, and logs the GPU time of depth of field every
+//!   120 frames, for `DOF_FRAMES` frames, 600 by default.
+
+use bevy::{
+    anti_alias::taa::TemporalAntiAliasing,
+    app::ScheduleRunnerPlugin,
+    asset::RenderAssetUsages,
+    camera::{CameraProjection, Hdr, RenderTarget, SubCameraView},
+    core_pipeline::tonemapping::Tonemapping,
+    image::{ImageAddressMode, ImageFilterMode, ImageSampler, ImageSamplerDescriptor},
+    math::Vec3A,
+    post_process::dof as builtin,
+    prelude::*,
+    render::{
+        RenderPlugin,
+        render_resource::{Extent3d, TextureDimension, TextureFormat, TextureUsages},
+        settings::{WgpuFeatures, WgpuSettings},
+        view::screenshot::{Screenshot, ScreenshotCaptured},
+    },
+    winit::WinitPlugin,
+};
+use bevy_dof::{DepthOfField, DepthOfFieldPlugin};
+use std::{
+    f32::consts::PI,
+    sync::{
+        Mutex,
+        atomic::{AtomicU32, Ordering},
+    },
+    time::Duration,
+};
+
+fn setting<T: std::str::FromStr>(key: &str) -> Option<T> {
+    std::env::var(key).ok()?.parse().ok()
+}
+
+fn flag(key: &str) -> bool {
+    std::env::var(key).is_ok_and(|v| !v.is_empty() && v != "0")
+}
+
+#[derive(Resource, Clone, Copy, PartialEq, Debug)]
+enum Impl {
+    New,
+    Old,
+    Off,
+    Truth,
+}
+
+/// Frames rendered before the first is saved: shaders and textures are ready by then, and temporal
+/// antialiasing has settled.
+const WARM_UP: u32 = 24;
+const FOV: f32 = 20.0 * PI / 180.0;
+/// A full frame sensor: with this field of view, a 68 mm lens.
+const SENSOR_HEIGHT: f32 = 0.024;
+
+/// The image rendered to, when there is no window.
+#[derive(Resource)]
+struct Offscreen(Handle<Image>);
+
+fn main() {
+    let timing = flag("DOF_TIMING");
+    let offscreen = timing || std::env::var("DOF_OUT").is_ok();
+    let implementation = match std::env::var("DOF_IMPL").as_deref() {
+        Ok("old") => Impl::Old,
+        Ok("off") => Impl::Off,
+        Ok("truth") => Impl::Truth,
+        _ => Impl::New,
+    };
+    let mut plugins = DefaultPlugins.set(RenderPlugin {
+        synchronous_pipeline_compilation: offscreen,
+        render_creation: WgpuSettings {
+            features: if timing {
+                WgpuFeatures::TIMESTAMP_QUERY
+            } else {
+                WgpuFeatures::empty()
+            },
+            ..default()
+        }
+        .into(),
+        ..default()
+    });
+    if offscreen {
+        plugins = plugins
+            .set(WindowPlugin {
+                primary_window: None,
+                exit_condition: bevy::window::ExitCondition::DontExit,
+                ..default()
+            })
+            .disable::<WinitPlugin>()
+            .add(ScheduleRunnerPlugin::run_loop(Duration::ZERO));
+    }
+    let mut app = App::new();
+    app.add_plugins((plugins, DepthOfFieldPlugin))
+        .insert_resource(implementation)
+        .insert_resource(ClearColor(Color::BLACK))
+        .insert_resource(GlobalAmbientLight::NONE)
+        .add_systems(Startup, setup);
+    if offscreen {
+        app.add_systems(Update, (move_over_lens, capture));
+    } else {
+        app.add_systems(Update, controls);
+    }
+    app.run();
+}
+
+fn lens() -> DepthOfField {
+    DepthOfField {
+        focal_distance: setting("DOF_FOCUS").unwrap_or(4.0),
+        aperture_f_stops: setting("DOF_FSTOP").unwrap_or(1.4),
+        sensor_height: SENSOR_HEIGHT,
+        blades: setting("DOF_BLADES").unwrap_or(0),
+        samples: setting("DOF_SAMPLES").unwrap_or(DepthOfField::default().samples),
+        max_blur: setting("DOF_MAX_BLUR").unwrap_or(DepthOfField::default().max_blur),
+        ..default()
+    }
+}
+
+/// Bevy's depth of field with the same lens.
+fn builtin_lens(lens: &DepthOfField, width: f32) -> builtin::DepthOfField {
+    builtin::DepthOfField {
+        mode: builtin::DepthOfFieldMode::Bokeh,
+        focal_distance: lens.focal_distance,
+        aperture_f_stops: lens.aperture_f_stops,
+        sensor_height: lens.sensor_height,
+        max_circle_of_confusion_diameter: 2.0 * lens.max_blur * width,
+        max_depth: lens.max_depth,
+    }
+}
+
+fn setup(
+    mut commands: Commands,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut images: ResMut<Assets<Image>>,
+    implementation: Res<Impl>,
+    windows: Query<&Window>,
+) {
+    let night = std::env::var("DOF_SCENE").is_ok_and(|s| s == "night");
+    let (width, height) = std::env::var("DOF_SIZE")
+        .ok()
+        .and_then(|s| {
+            let (w, h) = s.split_once('x')?;
+            Some((w.parse().ok()?, h.parse().ok()?))
+        })
+        .unwrap_or((1280, 720));
+
+    let mut camera = commands.spawn((
+        Camera3d::default(),
+        Hdr,
+        Projection::from(PerspectiveProjection {
+            fov: FOV,
+            ..default()
+        }),
+        view_from(),
+        if flag("DOF_MSAA") {
+            Msaa::Sample4
+        } else {
+            Msaa::Off
+        },
+    ));
+    if flag("DOF_TAA") {
+        camera.insert(TemporalAntiAliasing::default());
+    }
+    let lens = lens();
+    match *implementation {
+        Impl::New => {
+            camera.insert(lens);
+        }
+        Impl::Old => {
+            camera.insert(builtin_lens(&lens, width as f32));
+        }
+        _ => {}
+    }
+    if windows.is_empty() {
+        let mut image = Image::new_fill(
+            Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            TextureDimension::D2,
+            &[0; 8],
+            TextureFormat::Rgba16Float,
+            RenderAssetUsages::RENDER_WORLD,
+        );
+        image.texture_descriptor.usage |= TextureUsages::RENDER_ATTACHMENT
+            | TextureUsages::COPY_SRC
+            | TextureUsages::TEXTURE_BINDING;
+        let image = images.add(image);
+        camera.insert((RenderTarget::Image(image.clone().into()), Tonemapping::None));
+        commands.insert_resource(Offscreen(image));
+    }
+
+    let checks = |images: &mut Assets<Image>, dark: u8, light: u8| {
+        let size = 64;
+        let pixels = (0..size * size)
+            .flat_map(|i| {
+                let v = if (i % size / 8 + i / size / 8) % 2 == 0 {
+                    dark
+                } else {
+                    light
+                };
+                [v, v, v, 255]
+            })
+            .collect();
+        let mut image = Image::new(
+            Extent3d {
+                width: size,
+                height: size,
+                depth_or_array_layers: 1,
+            },
+            TextureDimension::D2,
+            pixels,
+            TextureFormat::Rgba8UnormSrgb,
+            RenderAssetUsages::RENDER_WORLD,
+        );
+        image.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+            address_mode_u: ImageAddressMode::Repeat,
+            address_mode_v: ImageAddressMode::Repeat,
+            mag_filter: ImageFilterMode::Linear,
+            ..default()
+        });
+        images.add(image)
+    };
+    let fine = checks(&mut images, 60, 220);
+    let mut paint = |color: Color| {
+        materials.add(StandardMaterial {
+            base_color: color,
+            perceptual_roughness: 0.8,
+            ..default()
+        })
+    };
+    let red = paint(Color::srgb(0.8, 0.12, 0.08));
+    let blue = paint(Color::srgb(0.1, 0.25, 0.7));
+    let green = paint(Color::srgb(0.15, 0.5, 0.2));
+    let white = paint(Color::srgb(0.85, 0.85, 0.8));
+    let checked = |color: Color, repeat: f32| StandardMaterial {
+        base_color: color,
+        base_color_texture: Some(fine.clone()),
+        perceptual_roughness: 0.9,
+        uv_transform: bevy::math::Affine2::from_scale(Vec2::splat(repeat)),
+        ..default()
+    };
+    let floor = materials.add(checked(Color::srgb(0.7, 0.65, 0.6), 10.0));
+    let subject = materials.add(checked(Color::srgb(1.0, 0.75, 0.5), 3.0));
+    let wall = materials.add(checked(Color::srgb(0.55, 0.65, 0.8), 6.0));
+
+    let ball = meshes.add(Sphere::new(1.0).mesh().uv(64, 32));
+    let pole = meshes.add(Cylinder::new(1.0, 1.0).mesh().resolution(48));
+    let cube = meshes.add(Cuboid::from_length(1.0));
+    let mut add = |mesh: &Handle<Mesh>, material: &Handle<StandardMaterial>, at, scale| {
+        commands.spawn((
+            Mesh3d(mesh.clone()),
+            MeshMaterial3d(material.clone()),
+            Transform::from_translation(at).with_scale(scale),
+        ));
+    };
+    // The subject, in focus, 4 m from the camera, with thin rods beside it.
+    add(&ball, &subject, Vec3::new(0.0, 0.3, 0.0), Vec3::splat(0.3));
+    for i in 0..4 {
+        let at = Vec3::new(0.42 + 0.07 * i as f32, 0.35, 0.0);
+        let radius = 0.012 / (1 + i) as f32;
+        add(&pole, &white, at, Vec3::new(radius, 0.7, radius));
+    }
+    // Near things, against what is in focus and what isn't.
+    add(
+        &pole,
+        &red,
+        Vec3::new(-0.27, 0.4, 2.2),
+        Vec3::new(0.05, 1.6, 0.05),
+    );
+    add(&ball, &blue, Vec3::new(0.32, 0.28, 2.5), Vec3::splat(0.09));
+    // Far things, one in front of another.
+    add(
+        &pole,
+        &green,
+        Vec3::new(-0.75, 0.8, -3.0),
+        Vec3::new(0.12, 1.6, 0.12),
+    );
+    add(
+        &cube,
+        &red,
+        Vec3::new(1.1, 0.4, -4.0),
+        Vec3::new(0.7, 0.8, 0.7),
+    );
+    add(
+        &cube,
+        &floor,
+        Vec3::new(0.0, -0.5, -8.0),
+        Vec3::new(20.0, 1.0, 24.0),
+    );
+    if night {
+        // Lights from 6 to 20 m beyond the focus, and a few nearer than it.
+        let mut bulb = |color: LinearRgba| {
+            materials.add(StandardMaterial {
+                base_color: Color::BLACK,
+                emissive: color * 60.0,
+                ..default()
+            })
+        };
+        let colors = [
+            bulb(LinearRgba::rgb(1.0, 0.55, 0.2)),
+            bulb(LinearRgba::rgb(1.0, 0.8, 0.5)),
+            bulb(LinearRgba::rgb(0.3, 0.6, 1.0)),
+            bulb(LinearRgba::rgb(1.0, 0.15, 0.1)),
+        ];
+        for i in 0..70 {
+            let (a, b, c) = (halton(i + 1, 2), halton(i + 1, 3), halton(i + 1, 5));
+            let distance = 10.0 + 14.0 * c;
+            let at = Vec3::new(
+                (a - 0.5) * 0.6 * distance,
+                0.3 + b * 0.18 * distance,
+                4.0 - distance,
+            );
+            add(&ball, &colors[i as usize % 4], at, Vec3::splat(0.02));
+        }
+        // A dark backdrop, rather than an empty sky, which Bevy's depth of field doesn't blur.
+        let dark = materials.add(Color::srgb(0.01, 0.01, 0.015));
+        add(
+            &cube,
+            &dark,
+            Vec3::new(0.0, 5.0, -24.0),
+            Vec3::new(60.0, 40.0, 0.2),
+        );
+        for i in 0..5 {
+            let at = Vec3::new(-0.1 + 0.09 * i as f32, 0.62, 2.4 - 0.1 * i as f32);
+            add(&ball, &colors[i % 4], at, Vec3::splat(0.0025));
+        }
+    } else {
+        add(
+            &cube,
+            &wall,
+            Vec3::new(0.0, 2.0, -9.0),
+            Vec3::new(16.0, 6.0, 0.2),
+        );
+    }
+    commands.spawn((
+        DirectionalLight {
+            illuminance: if night { 400.0 } else { 9000.0 },
+            shadow_maps_enabled: true,
+            ..default()
+        },
+        Transform::from_xyz(-3.0, 5.0, 4.0).looking_at(Vec3::ZERO, Vec3::Y),
+    ));
+    commands.insert_resource(GlobalAmbientLight {
+        brightness: if night { 20.0 } else { 900.0 },
+        ..default()
+    });
+}
+
+fn view_from() -> Transform {
+    Transform::from_xyz(0.0, 0.6, 4.0).looking_at(Vec3::new(0.0, 0.38, 0.0), Vec3::Y)
+}
+
+fn halton(mut i: u32, base: u32) -> f32 {
+    let (mut f, mut r) = (1.0, 0.0);
+    while i > 0 {
+        f /= base as f32;
+        r += f * (i % base) as f32;
+        i /= base;
+    }
+    r
+}
+
+/// Point `i` of the aperture, for a circle of radius 1 or a polygon of the same area.
+fn aperture_point(i: u32, blades: u32) -> Vec2 {
+    let inside = |p: Vec2| {
+        if blades < 3 {
+            return p.length() <= 1.0;
+        }
+        let half_side = PI / blades as f32;
+        let from_middle = p.to_angle().rem_euclid(2.0 * half_side) - half_side;
+        let same_area = (half_side / (half_side.sin() * half_side.cos())).sqrt();
+        p.length() <= same_area * half_side.cos() / from_middle.cos()
+    };
+    (1..)
+        .map(|k| (Vec2::new(halton(k, 2), halton(k, 3)) * 2.0 - 1.0) * 1.6)
+        .filter(|&p| inside(p))
+        .nth(i as usize)
+        .unwrap()
+}
+
+/// A perspective view from a point off the lens's center, which keeps the plane in focus still.
+#[derive(Clone, Debug)]
+struct OffCenter {
+    base: PerspectiveProjection,
+    offset: Vec2,
+    focus: f32,
+}
+
+impl CameraProjection for OffCenter {
+    fn get_clip_from_view(&self) -> Mat4 {
+        let mut m = self.base.get_clip_from_view();
+        m.z_axis.x -= m.x_axis.x * self.offset.x / self.focus;
+        m.z_axis.y -= m.y_axis.y * self.offset.y / self.focus;
+        m
+    }
+    fn get_clip_from_view_for_sub(&self, _: &SubCameraView) -> Mat4 {
+        self.get_clip_from_view()
+    }
+    fn update(&mut self, width: f32, height: f32) {
+        self.base.update(width, height);
+    }
+    fn far(&self) -> f32 {
+        self.base.far()
+    }
+    fn get_frustum_corners(&self, near: f32, far: f32) -> [Vec3A; 8] {
+        self.base.get_frustum_corners(near, far)
+    }
+}
+
+/// For the ground truth, looks through another point of the lens each frame.
+fn move_over_lens(
+    mut camera: Single<(&mut Transform, &mut Projection), With<Camera3d>>,
+    implementation: Res<Impl>,
+    offscreen: Res<Offscreen>,
+    images: Res<Assets<Image>>,
+    mut frame: Local<u32>,
+) {
+    *frame += 1;
+    if *implementation != Impl::Truth {
+        return;
+    }
+    let lens = lens();
+    let focal_length = SENSOR_HEIGHT / (2.0 * (FOV / 2.0).tan());
+    let radius = focal_length / (2.0 * lens.aperture_f_stops);
+    let point = frame.saturating_sub(WARM_UP + 1);
+    let offset = aperture_point(point, lens.blades) * radius;
+    let from = view_from();
+    let (transform, projection) = &mut *camera;
+    **transform = from.with_translation(from.transform_point(offset.extend(0.0)));
+    let size = images.get(&offscreen.0).unwrap().size_f32();
+    **projection = Projection::custom(OffCenter {
+        base: PerspectiveProjection {
+            fov: FOV,
+            aspect_ratio: size.x / size.y,
+            ..default()
+        },
+        offset,
+        focus: lens.focal_distance,
+    });
+}
+
+/// The sum of the frames captured for the ground truth.
+static SUM: Mutex<Vec<f32>> = Mutex::new(Vec::new());
+static CAPTURED: AtomicU32 = AtomicU32::new(0);
+
+fn capture(
+    mut commands: Commands,
+    offscreen: Res<Offscreen>,
+    implementation: Res<Impl>,
+    mut frame: Local<u32>,
+    mut exit: MessageWriter<AppExit>,
+) {
+    *frame += 1;
+    let now = *frame - 1;
+    if flag("DOF_TIMING") {
+        if now >= setting("DOF_FRAMES").unwrap_or(600) {
+            exit.write(AppExit::Success);
+        }
+        return;
+    }
+    let truth = *implementation == Impl::Truth;
+    let count: u32 = if truth {
+        setting("DOF_LENS").unwrap_or(256)
+    } else {
+        setting("DOF_FRAMES").unwrap_or(1)
+    };
+    if CAPTURED.load(Ordering::Acquire) == count {
+        exit.write(AppExit::Success);
+        return;
+    }
+    if now < WARM_UP || now >= WARM_UP + count {
+        return;
+    }
+    let index = now - WARM_UP;
+    commands
+        .spawn(Screenshot::image(offscreen.0.clone()))
+        .observe(move |captured: On<ScreenshotCaptured>| {
+            let image = &captured.image;
+            let data = image.data.as_deref().unwrap_or_default();
+            let name = std::env::var("DOF_OUT").unwrap();
+            if truth {
+                let mut sum = SUM.lock().unwrap();
+                sum.resize(data.len() / 2, 0.0);
+                for (sum, half) in sum.iter_mut().zip(data.as_chunks::<2>().0) {
+                    *sum += half::f16::from_le_bytes(*half).to_f32();
+                }
+                if CAPTURED.load(Ordering::Acquire) + 1 == count {
+                    let mean: Vec<u8> = sum
+                        .iter()
+                        .flat_map(|s| half::f16::from_f32(s / count as f32).to_le_bytes())
+                        .collect();
+                    save(&name, image.size(), &mean);
+                }
+            } else if count == 1 {
+                save(&name, image.size(), data);
+            } else {
+                save(&format!("{name}-{index}"), image.size(), data);
+            }
+            CAPTURED.fetch_add(1, Ordering::AcqRel);
+        });
+}
+
+fn save(name: &str, size: UVec2, data: &[u8]) {
+    std::fs::create_dir_all("out").unwrap();
+    let mut bytes = Vec::with_capacity(data.len() + 8);
+    bytes.extend(size.x.to_le_bytes());
+    bytes.extend(size.y.to_le_bytes());
+    bytes.extend(data);
+    std::fs::write(format!("out/{name}.hdr16"), bytes).unwrap();
+}
+
+fn controls(
+    mut commands: Commands,
+    keys: Res<ButtonInput<KeyCode>>,
+    time: Res<Time>,
+    mut window: Single<&mut Window>,
+    camera: Single<Entity, With<Camera3d>>,
+    mut implementation: ResMut<Impl>,
+    mut settings: Local<Option<DepthOfField>>,
+) {
+    let settings = settings.get_or_insert_with(lens);
+    if keys.just_pressed(KeyCode::Space) {
+        *implementation = match *implementation {
+            Impl::New => Impl::Old,
+            Impl::Old => Impl::Off,
+            _ => Impl::New,
+        };
+        commands
+            .entity(*camera)
+            .remove::<(DepthOfField, builtin::DepthOfField)>();
+    }
+    let step = |up, down| {
+        let by = keys.pressed(up) as i32 - keys.pressed(down) as i32;
+        (by as f32 * time.delta_secs()).exp()
+    };
+    settings.focal_distance *= step(KeyCode::ArrowUp, KeyCode::ArrowDown);
+    settings.aperture_f_stops *= step(KeyCode::ArrowRight, KeyCode::ArrowLeft);
+    let mut camera = commands.entity(*camera);
+    match *implementation {
+        Impl::New => {
+            camera.insert(*settings);
+        }
+        Impl::Old => {
+            camera.insert(builtin_lens(settings, window.physical_width() as f32));
+        }
+        _ => {}
+    }
+    window.title = format!(
+        "{:?}: focus {:.2} m, f/{:.1} (Space, arrows)",
+        *implementation, settings.focal_distance, settings.aperture_f_stops
+    );
+}

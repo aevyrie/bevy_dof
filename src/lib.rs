@@ -1,0 +1,456 @@
+//! Depth of field for Bevy, as a standalone plugin: a half resolution gather that keeps what is
+//! nearer than the focus apart from the rest, as current game engines do.
+//!
+//! Add [`DepthOfFieldPlugin`] to the app, and the [`DepthOfField`] component to a camera, instead
+//! of Bevy's own component of the same name. The shader, `depth_of_field.wesl`, describes each
+//! pass.
+
+mod pipeline;
+#[cfg(feature = "timing")]
+mod timing;
+
+use bevy::{
+    camera::{PhysicalCameraParameters, Projection, TonemappingPass},
+    core_pipeline::schedule::{Core3d, Core3dSystems},
+    ecs::{query::QueryItem, system::lifetimeless::Read},
+    prelude::*,
+    render::{
+        Render, RenderApp, RenderStartup, RenderSystems,
+        camera::TemporalJitter,
+        diagnostic::RecordDiagnostics,
+        extract_component::{
+            ComponentUniforms, DynamicUniformIndex, ExtractComponent, ExtractComponentPlugin,
+            UniformComponentPlugin,
+        },
+        render_resource::{
+            BindGroupEntries, ComputePassDescriptor, Extent3d, LoadOp, Operations, PipelineCache,
+            RenderPassColorAttachment, RenderPassDescriptor, ShaderType, StoreOp,
+            TextureDescriptor, TextureDimension, TextureFormat, TextureUsages, TextureView,
+        },
+        renderer::{RenderContext, RenderDevice, ViewQuery},
+        sync_component::SyncComponent,
+        texture::{CachedTexture, TextureCache},
+        view::{ViewDepthStencilTexture, ViewTarget, prepare_view_targets},
+    },
+};
+use pipeline::{DepthOfFieldPipeline, DepthOfFieldPipelines};
+
+/// Pixels of the half size image along each side of a tile. Must match `TILE` in the shader.
+const TILE_SIZE: u32 = 8;
+/// The format of every texture between the passes.
+const FORMAT: TextureFormat = TextureFormat::Rgba16Float;
+
+/// Blurs what a camera isn't focused on, like a lens does.
+///
+/// ```
+/// # use bevy::prelude::*;
+/// # use bevy_dof::DepthOfField;
+/// # fn setup(mut commands: Commands) {
+/// commands.spawn((
+///     Camera3d::default(),
+///     DepthOfField {
+///         focal_distance: 4.0,
+///         aperture_f_stops: 1.4,
+///         ..default()
+///     },
+/// ));
+/// # }
+/// ```
+///
+/// The amount of blur follows from the focal distance, f-number, sensor height and field of view,
+/// and matches Bevy's own depth of field with the same settings.
+///
+/// It runs after temporal antialiasing, and before motion blur and bloom.
+///
+/// Limitations:
+/// - What a blurred thing in the foreground hides isn't in the image, so the background seen
+///   through its soft edges is a guess from what is around it.
+/// - Transparent things aren't in the depth buffer, so they blur like what is behind them.
+/// - Custom projections aren't supported: they get no blur.
+/// - It needs compute shaders, so it does nothing on WebGL2.
+#[derive(Component, Reflect, Clone, Copy, Debug)]
+#[reflect(Component, Default, Clone)]
+#[require(TonemappingPass)]
+pub struct DepthOfField {
+    /// The distance to what is in focus, in meters.
+    pub focal_distance: f32,
+    /// The f-number: the lens's focal length divided by its aperture's diameter. Lower blurs more.
+    pub aperture_f_stops: f32,
+    /// The height of the camera's sensor, in meters. With the field of view, it gives the lens's
+    /// focal length. The default is Bevy's: 18.66 mm, for Super 35 film.
+    pub sensor_height: f32,
+    /// Things further than this blur as if they were at this distance.
+    pub max_depth: f32,
+    /// The largest blur radius, as a fraction of the view's width. Things further out of focus than
+    /// this aren't blurred more. Larger blurs are noisier, as the same samples are spread wider.
+    pub max_blur: f32,
+    /// How many points of the aperture each blurred pixel is averaged from. Zero turns the effect
+    /// off.
+    pub samples: u32,
+    /// How many blades close the aperture, which gives small lights out of focus their shape. Fewer
+    /// than 3 is a circle.
+    pub blades: u32,
+    /// How far the blades bow out, from `0.0` for a polygon to `1.0` for a circle.
+    pub roundness: f32,
+    /// The aperture's rotation, in radians, counterclockwise.
+    pub rotation: f32,
+}
+
+impl Default for DepthOfField {
+    fn default() -> Self {
+        Self::from_physical_camera(&PhysicalCameraParameters::default())
+    }
+}
+
+impl DepthOfField {
+    /// The depth of field of a physical camera. With the same parameters given to
+    /// [`Exposure::from_physical_camera`](bevy::camera::Exposure::from_physical_camera), blur and
+    /// exposure match.
+    pub fn from_physical_camera(camera: &PhysicalCameraParameters) -> Self {
+        Self {
+            focal_distance: 10.0,
+            aperture_f_stops: camera.aperture_f_stops,
+            sensor_height: camera.sensor_height,
+            max_depth: f32::INFINITY,
+            max_blur: 0.025,
+            samples: 48,
+            blades: 0,
+            roundness: 0.0,
+            rotation: 0.0,
+        }
+    }
+}
+
+/// [`DepthOfField`] on the GPU. See `DepthOfField` in the shader.
+#[doc(hidden)]
+#[derive(Component, ShaderType, Clone, Copy)]
+pub struct DepthOfFieldUniform {
+    depth_from_view: Vec4,
+    focal_distance: f32,
+    blur_scale: f32,
+    max_depth: f32,
+    max_blur: f32,
+    samples: u32,
+    blades: u32,
+    roundness: f32,
+    rotation: f32,
+    jittered: u32,
+}
+
+impl DepthOfFieldUniform {
+    fn new(settings: &DepthOfField, projection: &Projection, jittered: bool) -> Option<Self> {
+        // The height of the view at the focal distance.
+        let view_height = match projection {
+            Projection::Perspective(p) => 2.0 * settings.focal_distance * (0.5 * p.fov).tan(),
+            Projection::Orthographic(o) => o.area.height(),
+            Projection::Custom(_) => return None,
+        };
+        if settings.samples == 0 {
+            return None;
+        }
+        let sensor = settings.sensor_height;
+        let clip_from_view = projection.get_clip_from_view();
+        Some(Self {
+            depth_from_view: Vec4::new(
+                clip_from_view.z_axis.z,
+                clip_from_view.w_axis.z,
+                clip_from_view.z_axis.w,
+                clip_from_view.w_axis.w,
+            ),
+            focal_distance: settings.focal_distance,
+            // As in Bevy's, kept finite when focused within the focal length.
+            blur_scale: sensor
+                / (settings.aperture_f_stops * view_height * (view_height - sensor))
+                    .max(f32::EPSILON),
+            // The shader can't be given infinity on every platform.
+            max_depth: settings.max_depth.min(1e9),
+            max_blur: settings.max_blur.max(0.0),
+            samples: settings.samples,
+            blades: settings.blades,
+            roundness: settings.roundness.clamp(0.0, 1.0),
+            rotation: settings.rotation,
+            jittered: jittered as u32,
+        })
+    }
+}
+
+impl SyncComponent<RenderApp> for DepthOfField {
+    type Target = (
+        DepthOfFieldUniform,
+        DepthOfFieldPipelines,
+        DepthOfFieldTextures,
+    );
+}
+
+impl ExtractComponent<RenderApp> for DepthOfField {
+    type QueryData = (Read<Self>, Read<Projection>, Has<TemporalJitter>);
+    type QueryFilter = With<Camera>;
+    type Out = DepthOfFieldUniform;
+
+    fn extract_component(
+        (settings, projection, jittered): QueryItem<Self::QueryData>,
+    ) -> Option<Self::Out> {
+        DepthOfFieldUniform::new(settings, projection, jittered)
+    }
+}
+
+/// The textures between the passes.
+#[doc(hidden)]
+#[derive(Component)]
+pub struct DepthOfFieldTextures {
+    half_image: CachedTexture,
+    tiles: CachedTexture,
+    dilated_tiles: CachedTexture,
+    /// The background and foreground from the gather, and again once smoothed.
+    layers: [CachedTexture; 2],
+    smoothed: [CachedTexture; 2],
+    half_size: UVec2,
+}
+
+/// Adds [`DepthOfField`] to the app.
+#[derive(Default)]
+pub struct DepthOfFieldPlugin;
+
+impl Plugin for DepthOfFieldPlugin {
+    fn build(&self, app: &mut App) {
+        bevy::asset::embedded_asset!(app, "depth_of_field.wesl");
+        app.add_plugins((
+            ExtractComponentPlugin::<DepthOfField>::default(),
+            UniformComponentPlugin::<DepthOfFieldUniform>::default(),
+        ));
+        let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
+            return;
+        };
+        render_app
+            .add_systems(RenderStartup, pipeline::init_pipeline)
+            .add_systems(
+                Render,
+                (
+                    pipeline::prepare_pipelines.in_set(RenderSystems::Prepare),
+                    (make_depth_readable, prepare_textures)
+                        .after(prepare_view_targets)
+                        .in_set(RenderSystems::PrepareViews)
+                        .ambiguous_with_all(),
+                ),
+            )
+            // Motion blur and bloom are in the next set, `PostProcess`: things blur by their
+            // motion while the shutter is open, however sharp the lens made them.
+            .add_systems(
+                Core3d,
+                depth_of_field
+                    .after(bevy::anti_alias::taa::temporal_anti_alias)
+                    .in_set(Core3dSystems::EarlyPostProcess),
+            );
+        #[cfg(feature = "timing")]
+        timing::install(render_app);
+    }
+}
+
+fn make_depth_readable(mut cameras: Query<&mut Camera3d, With<DepthOfFieldUniform>>) {
+    for mut camera in &mut cameras {
+        camera.depth_texture_usages.0 |= TextureUsages::TEXTURE_BINDING.bits();
+    }
+}
+
+fn prepare_textures(
+    mut commands: Commands,
+    device: Res<RenderDevice>,
+    mut cache: ResMut<TextureCache>,
+    views: Query<(Entity, &ViewTarget), With<DepthOfFieldUniform>>,
+) {
+    for (entity, target) in &views {
+        let size = target.main_texture().size();
+        let half_size = UVec2::new(size.width.div_ceil(2), size.height.div_ceil(2));
+        let mut texture = |label, size: UVec2, usage| {
+            cache.get(
+                &device,
+                TextureDescriptor {
+                    label: Some(label),
+                    size: Extent3d {
+                        width: size.x,
+                        height: size.y,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: TextureDimension::D2,
+                    format: FORMAT,
+                    usage: usage | TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                },
+            )
+        };
+        let tiles = half_size.map(|n| n.div_ceil(TILE_SIZE));
+        let (written, drawn) = (
+            TextureUsages::STORAGE_BINDING,
+            TextureUsages::RENDER_ATTACHMENT,
+        );
+        commands.entity(entity).insert(DepthOfFieldTextures {
+            half_image: texture("dof_half_image", half_size, written),
+            tiles: texture("dof_tiles", tiles, written),
+            dilated_tiles: texture("dof_dilated_tiles", tiles, written),
+            layers: ["dof_background", "dof_foreground"]
+                .map(|label| texture(label, half_size, drawn)),
+            smoothed: ["dof_smoothed_background", "dof_smoothed_foreground"]
+                .map(|label| texture(label, half_size, drawn)),
+            half_size,
+        });
+    }
+}
+
+fn drawn_to(view: &TextureView) -> Option<RenderPassColorAttachment<'_>> {
+    Some(RenderPassColorAttachment {
+        view,
+        depth_slice: None,
+        resolve_target: None,
+        ops: Operations {
+            load: LoadOp::Clear(default()),
+            store: StoreOp::Store,
+        },
+    })
+}
+
+/// Draws the depth of field of one view.
+pub fn depth_of_field(
+    view: ViewQuery<(
+        &ViewTarget,
+        &ViewDepthStencilTexture,
+        &DepthOfFieldPipelines,
+        &DepthOfFieldTextures,
+        &DynamicUniformIndex<DepthOfFieldUniform>,
+    )>,
+    pipeline: Res<DepthOfFieldPipeline>,
+    pipeline_cache: Res<PipelineCache>,
+    uniforms: Res<ComponentUniforms<DepthOfFieldUniform>>,
+    mut ctx: RenderContext,
+) {
+    let (target, depth, pipelines, textures, uniform_index) = view.into_inner();
+    let (
+        Some(depth),
+        Some(settings),
+        Some(prepare),
+        Some(dilate),
+        Some(gather),
+        Some(smooth),
+        Some(composite),
+    ) = (
+        depth.attachment.depth_stencil_views().depth_only_view(),
+        uniforms.uniforms().binding(),
+        pipeline_cache.get_compute_pipeline(pipelines.prepare),
+        pipeline_cache.get_compute_pipeline(pipelines.dilate),
+        pipeline_cache.get_render_pipeline(pipelines.gather),
+        pipeline_cache.get_render_pipeline(pipelines.smooth),
+        pipeline_cache.get_render_pipeline(pipelines.composite),
+    )
+    else {
+        return;
+    };
+    let device = ctx.render_device().clone();
+    let offset = [uniform_index.index()];
+    let post_process = target.post_process_write();
+    let source = post_process.source;
+    let half_image = &textures.half_image.default_view;
+    let tiles = &textures.tiles.default_view;
+    let dilated = &textures.dilated_tiles.default_view;
+    let [background, foreground] = textures.layers.each_ref().map(|t| &t.default_view);
+    let [smooth_background, smooth_foreground] =
+        textures.smoothed.each_ref().map(|t| &t.default_view);
+    let layout = |layout| pipeline_cache.get_bind_group_layout(layout);
+
+    let prepare_group = device.create_bind_group(
+        "dof_prepare",
+        &layout(pipeline.prepare_layout(pipelines.multisampled)),
+        &BindGroupEntries::with_indices((
+            (0, settings.clone()),
+            (1, source),
+            (2, depth),
+            (8, half_image),
+            (9, tiles),
+        )),
+    );
+    let dilate_group = device.create_bind_group(
+        "dof_dilate",
+        &layout(&pipeline.dilate_layout),
+        &BindGroupEntries::with_indices((
+            (0, settings.clone()),
+            (1, source),
+            (4, tiles),
+            (9, dilated),
+        )),
+    );
+    let gather_group = device.create_bind_group(
+        "dof_gather",
+        &layout(&pipeline.gather_layout),
+        &BindGroupEntries::with_indices(((0, settings.clone()), (3, half_image), (4, dilated))),
+    );
+    let smooth_group = device.create_bind_group(
+        "dof_smooth",
+        &layout(&pipeline.smooth_layout),
+        &BindGroupEntries::with_indices(((4, dilated), (5, background), (6, foreground))),
+    );
+    let composite_group = device.create_bind_group(
+        "dof_composite",
+        &layout(pipeline.composite_layout(pipelines.multisampled)),
+        &BindGroupEntries::with_indices((
+            (0, settings),
+            (1, source),
+            (2, depth),
+            (4, dilated),
+            (5, smooth_background),
+            (6, smooth_foreground),
+            (7, &pipeline.linear_sampler),
+        )),
+    );
+
+    let diagnostics = ctx.diagnostic_recorder();
+    let diagnostics = diagnostics.as_deref();
+    let time_span = diagnostics.time_span(ctx.command_encoder(), "depth_of_field");
+    {
+        let mut pass = ctx
+            .command_encoder()
+            .begin_compute_pass(&ComputePassDescriptor {
+                label: Some("dof_prepare"),
+                timestamp_writes: None,
+            });
+        let groups = textures.half_size.map(|n| n.div_ceil(TILE_SIZE));
+        pass.set_pipeline(prepare);
+        pass.set_bind_group(0, &prepare_group, &offset);
+        pass.dispatch_workgroups(groups.x, groups.y, 1);
+        pass.set_pipeline(dilate);
+        pass.set_bind_group(0, &dilate_group, &offset);
+        pass.dispatch_workgroups(groups.x.div_ceil(8), groups.y.div_ceil(8), 1);
+    }
+    let two_layers = [drawn_to(background), drawn_to(foreground)];
+    let two_smoothed = [drawn_to(smooth_background), drawn_to(smooth_foreground)];
+    let image = [drawn_to(post_process.destination)];
+    for (label, pipeline, targets, group, offset) in [
+        (
+            "dof_gather",
+            gather,
+            &two_layers[..],
+            &gather_group,
+            &offset[..],
+        ),
+        ("dof_smooth", smooth, &two_smoothed[..], &smooth_group, &[]),
+        (
+            "dof_composite",
+            composite,
+            &image[..],
+            &composite_group,
+            &offset[..],
+        ),
+    ] {
+        let mut pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
+            label: Some(label),
+            color_attachments: targets,
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_render_pipeline(pipeline);
+        pass.set_bind_group(0, group, offset);
+        pass.draw(0..3, 0..1);
+    }
+    time_span.end(ctx.command_encoder());
+}
