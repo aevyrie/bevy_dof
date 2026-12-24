@@ -1,7 +1,8 @@
 //! Evaluation scenes for depth of field: this crate's, Bevy's own, and a ground truth.
 //!
 //! - `DOF_SCENE`: `portrait` (a subject in focus between things near and far, by day, the default)
-//!   or `night` (the same, dark, before many small bright lights).
+//!   `night` (the same, dark, before many small bright lights), or `plain` (by day, without the
+//!   checks, which shows whether edges are smooth by themselves).
 //! - `DOF_IMPL`: `new` (this crate, the default), `old` (Bevy's, in its bokeh mode), `off`, or
 //!   `truth`: the average of `DOF_LENS` views (256 by default) from points across the lens.
 //! - `DOF_OUT=name`: renders offscreen without a window, saves `out/<name>.hdr16` and exits. That is
@@ -247,9 +248,10 @@ fn setup(
     let blue = paint(Color::srgb(0.1, 0.25, 0.7));
     let green = paint(Color::srgb(0.15, 0.5, 0.2));
     let white = paint(Color::srgb(0.85, 0.85, 0.8));
+    let plain = std::env::var("DOF_SCENE").is_ok_and(|s| s == "plain");
     let checked = |color: Color, repeat: f32| StandardMaterial {
         base_color: color,
-        base_color_texture: Some(fine.clone()),
+        base_color_texture: (!plain).then(|| fine.clone()),
         perceptual_roughness: 0.9,
         uv_transform: bevy::math::Affine2::from_scale(Vec2::splat(repeat)),
         ..default()

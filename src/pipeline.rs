@@ -19,7 +19,7 @@ use bevy::{
     },
 };
 
-use crate::{DepthOfFieldUniform, FORMAT};
+use crate::{DepthOfFieldUniform, FORMAT, GUESSED_FORMAT};
 
 /// What every view's depth of field shares.
 #[derive(Resource)]
@@ -96,7 +96,7 @@ pub(crate) fn init_pipeline(
             "dof_smooth_layout",
             &BindGroupLayoutEntries::with_indices(
                 ShaderStages::FRAGMENT,
-                ((4, image()), (5, image()), (6, image())),
+                ((4, image()), (5, image()), (6, image()), (10, image())),
             ),
         ),
         composite_layouts: [false, true].map(|multisampled| {
@@ -112,6 +112,10 @@ pub(crate) fn init_pipeline(
                         (5, image()),
                         (6, texture_2d(TextureSampleType::Float { filterable: true })),
                         (7, sampler(SamplerBindingType::Filtering)),
+                        (
+                            10,
+                            texture_2d(TextureSampleType::Float { filterable: true }),
+                        ),
                     ),
                 ),
             )
@@ -212,8 +216,16 @@ impl DepthOfFieldPipeline {
             multisampled,
             prepare: compute("prepare", self.prepare_layout(multisampled)),
             dilate: compute("dilate", &self.dilate_layout),
-            gather: draw("gather", &self.gather_layout, &[FORMAT; 2]),
-            smooth: draw("smooth_layers", &self.smooth_layout, &[FORMAT; 2]),
+            gather: draw(
+                "gather",
+                &self.gather_layout,
+                &[FORMAT, FORMAT, GUESSED_FORMAT],
+            ),
+            smooth: draw(
+                "smooth_layers",
+                &self.smooth_layout,
+                &[FORMAT, FORMAT, GUESSED_FORMAT],
+            ),
             composite: draw("composite", self.composite_layout(multisampled), &[format]),
         }
     }

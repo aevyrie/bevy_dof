@@ -37,8 +37,10 @@ use pipeline::{DepthOfFieldPipeline, DepthOfFieldPipelines};
 
 /// Pixels of the half size image along each side of a tile. Must match `TILE` in the shader.
 const TILE_SIZE: u32 = 8;
-/// The format of every texture between the passes.
+/// The format of the textures between the passes.
 const FORMAT: TextureFormat = TextureFormat::Rgba16Float;
+/// The format of how much of the background is guessed.
+const GUESSED_FORMAT: TextureFormat = TextureFormat::R8Unorm;
 
 /// Blurs what a camera isn't focused on, like a lens does.
 ///
@@ -201,9 +203,10 @@ pub struct DepthOfFieldTextures {
     half_image: CachedTexture,
     tiles: CachedTexture,
     dilated_tiles: CachedTexture,
-    /// The background and foreground from the gather, and again once smoothed.
-    layers: [CachedTexture; 2],
-    smoothed: [CachedTexture; 2],
+    /// The background, the foreground and how much is guessed, from the gather, and again once
+    /// smoothed. See `Layers` in the shader.
+    layers: [CachedTexture; 3],
+    smoothed: [CachedTexture; 3],
     half_size: UVec2,
 }
 
@@ -261,7 +264,7 @@ fn prepare_textures(
     for (entity, target) in &views {
         let size = target.main_texture().size();
         let half_size = UVec2::new(size.width.div_ceil(2), size.height.div_ceil(2));
-        let mut texture = |label, size: UVec2, usage| {
+        let mut texture = |label, format, size: UVec2, usage| {
             cache.get(
                 &device,
                 TextureDescriptor {
@@ -274,7 +277,7 @@ fn prepare_textures(
                     mip_level_count: 1,
                     sample_count: 1,
                     dimension: TextureDimension::D2,
-                    format: FORMAT,
+                    format,
                     usage: usage | TextureUsages::TEXTURE_BINDING,
                     view_formats: &[],
                 },
@@ -286,13 +289,19 @@ fn prepare_textures(
             TextureUsages::RENDER_ATTACHMENT,
         );
         commands.entity(entity).insert(DepthOfFieldTextures {
-            half_image: texture("dof_half_image", half_size, written),
-            tiles: texture("dof_tiles", tiles, written),
-            dilated_tiles: texture("dof_dilated_tiles", tiles, written),
-            layers: ["dof_background", "dof_foreground"]
-                .map(|label| texture(label, half_size, drawn)),
-            smoothed: ["dof_smoothed_background", "dof_smoothed_foreground"]
-                .map(|label| texture(label, half_size, drawn)),
+            half_image: texture("dof_half_image", FORMAT, half_size, written),
+            tiles: texture("dof_tiles", FORMAT, tiles, written),
+            dilated_tiles: texture("dof_dilated_tiles", FORMAT, tiles, written),
+            layers: [
+                texture("dof_background", FORMAT, half_size, drawn),
+                texture("dof_foreground", FORMAT, half_size, drawn),
+                texture("dof_guessed", GUESSED_FORMAT, half_size, drawn),
+            ],
+            smoothed: [
+                texture("dof_smoothed_background", FORMAT, half_size, drawn),
+                texture("dof_smoothed_foreground", FORMAT, half_size, drawn),
+                texture("dof_smoothed_guessed", GUESSED_FORMAT, half_size, drawn),
+            ],
             half_size,
         });
     }
@@ -352,8 +361,8 @@ pub fn depth_of_field(
     let half_image = &textures.half_image.default_view;
     let tiles = &textures.tiles.default_view;
     let dilated = &textures.dilated_tiles.default_view;
-    let [background, foreground] = textures.layers.each_ref().map(|t| &t.default_view);
-    let [smooth_background, smooth_foreground] =
+    let [background, foreground, guessed] = textures.layers.each_ref().map(|t| &t.default_view);
+    let [smooth_background, smooth_foreground, smooth_guessed] =
         textures.smoothed.each_ref().map(|t| &t.default_view);
     let layout = |layout| pipeline_cache.get_bind_group_layout(layout);
 
@@ -386,7 +395,12 @@ pub fn depth_of_field(
     let smooth_group = device.create_bind_group(
         "dof_smooth",
         &layout(&pipeline.smooth_layout),
-        &BindGroupEntries::with_indices(((4, dilated), (5, background), (6, foreground))),
+        &BindGroupEntries::with_indices((
+            (4, dilated),
+            (5, background),
+            (6, foreground),
+            (10, guessed),
+        )),
     );
     let composite_group = device.create_bind_group(
         "dof_composite",
@@ -399,6 +413,7 @@ pub fn depth_of_field(
             (5, smooth_background),
             (6, smooth_foreground),
             (7, &pipeline.linear_sampler),
+            (10, smooth_guessed),
         )),
     );
 
@@ -420,18 +435,26 @@ pub fn depth_of_field(
         pass.set_bind_group(0, &dilate_group, &offset);
         pass.dispatch_workgroups(groups.x.div_ceil(8), groups.y.div_ceil(8), 1);
     }
-    let two_layers = [drawn_to(background), drawn_to(foreground)];
-    let two_smoothed = [drawn_to(smooth_background), drawn_to(smooth_foreground)];
+    let layers = [
+        drawn_to(background),
+        drawn_to(foreground),
+        drawn_to(guessed),
+    ];
+    let smoothed = [
+        drawn_to(smooth_background),
+        drawn_to(smooth_foreground),
+        drawn_to(smooth_guessed),
+    ];
     let image = [drawn_to(post_process.destination)];
     for (label, pipeline, targets, group, offset) in [
         (
             "dof_gather",
             gather,
-            &two_layers[..],
+            &layers[..],
             &gather_group,
             &offset[..],
         ),
-        ("dof_smooth", smooth, &two_smoothed[..], &smooth_group, &[]),
+        ("dof_smooth", smooth, &smoothed[..], &smooth_group, &[]),
         (
             "dof_composite",
             composite,

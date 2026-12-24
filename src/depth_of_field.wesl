@@ -41,8 +41,6 @@ struct DepthOfField {
 
 /// Pixels of the half size image along each side of a tile. Must match `TILE_SIZE` in `lib.rs`.
 const TILE: i32 = 8;
-/// How far the background behind something is averaged over, in pixels.
-const FILL_SOFTNESS: f32 = 1.5;
 const PI: f32 = 3.14159265;
 const GOLDEN_ANGLE: f32 = 2.39996323;
 
@@ -61,6 +59,8 @@ const GOLDEN_ANGLE: f32 = 2.39996323;
 @group(0) @binding(5) var background: texture_2d<f32>;
 /// The foreground, multiplied by its coverage, which is in alpha.
 @group(0) @binding(6) var foreground: texture_2d<f32>;
+/// See `Layers`.
+@group(0) @binding(10) var guessed: texture_2d<f32>;
 @group(0) @binding(7) var linear_sampler: sampler;
 @if(COMPUTE)
 @group(0) @binding(8) var half_image_out: texture_storage_2d<rgba16float, write>;
@@ -202,6 +202,34 @@ fn is_nearer(radius: f32, largest: f32) -> f32 {
 struct Layers {
     @location(0) background: vec4<f32>,
     @location(1) foreground: vec4<f32>,
+    /// How much of the background here is a guess from around it: all of it behind something
+    /// blurred, and less and less with distance outside its edge. See `continue_background`.
+    @location(2) guessed: f32,
+}
+
+/// What is behind the foreground isn't in the image. This guesses it, as an average of the pixels
+/// around, except those as near as `nearness`, their blur radius. The closest count the most, by far.
+///
+/// It is continuous in position, across the edges of what it leaves out too. So that no line shows
+/// where the guess begins, the pixels outside such an edge fade to it before the edge.
+fn continue_background(position: vec2<f32>, nearness: f32, turn: f32, jitter: f32) -> vec3<f32> {
+    let size = vec2<i32>(textureDimensions(half_image));
+    let own = textureLoad(half_image, vec2<i32>(position), 0);
+    var sum = vec4(own.rgb, 1.0) * 1e-9;
+    for (var i = 0u; i < settings.samples; i++) {
+        let angle = f32(i) * GOLDEN_ANGLE + turn;
+        // Evenly spread over distances, so denser near this pixel.
+        let distance = (f32(i) + jitter) / f32(settings.samples) * (nearness + 3.0);
+        let offset = vec2(cos(angle), sin(angle)) * distance;
+        let at = clamp(vec2<i32>(floor(position + offset)), vec2(0), size - 1);
+        let s = textureLoad(half_image, at, 0);
+        // No finer than the blur of what is averaged.
+        let softness = 2.0 + s.a * s.a;
+        let falloff = softness + distance * distance;
+        let weight = distance / (falloff * falloff);
+        sum += vec4(s.rgb, 1.0) * weight * (1.0 - is_nearer(-s.a, nearness));
+    }
+    return sum.rgb / sum.a;
 }
 
 @fragment
@@ -213,10 +241,9 @@ fn gather(in: FullscreenVertexOutput) -> Layers {
     var out: Layers;
     out.background = vec4(center.rgb, max(center.a, 0.0));
     out.foreground = vec4(0.0);
+    out.guessed = 0.0;
 
-    // What is behind the foreground isn't in the image: continue it from around the foreground.
-    let hidden = center.a < -1.0;
-    let background_radius = select(center.a, -center.a + 2.0, hidden);
+    let background_radius = center.a;
     let foreground_radius = largest.x;
     let blur_background = background_radius > 0.5;
     let blur_foreground = foreground_radius > 0.5;
@@ -227,8 +254,7 @@ fn gather(in: FullscreenVertexOutput) -> Layers {
     let turn = noise(in.position.xy) * 2.0 * PI;
     let jitter = noise(in.position.yx + 37.0);
     let count = f32(settings.samples);
-    var behind = vec4(center.rgb, 1.0) * select(1.0, 1e-9, hidden);
-    behind *= PI / (count * max(background_radius * background_radius, 0.5));
+    var behind = vec4(center.rgb, 1.0) * PI / (count * max(background_radius * background_radius, 0.5));
     // The foreground in two parts, so that the nearer can cover the farther.
     var nearer = vec4(0.0);
     var farther = vec4(0.0);
@@ -243,16 +269,7 @@ fn gather(in: FullscreenVertexOutput) -> Layers {
         let share = edge * edge;
 
         // The image of the aperture is upside down beyond the focus, and upright nearer than it.
-        if hidden {
-            // Continue the background from its nearest visible points, so that it meets what is
-            // outside the edge. These points are denser near this pixel.
-            let distance = along * along * background_radius;
-            let at = clamp(vec2<i32>(floor(in.position.xy - point * along * background_radius)), vec2(0), size - 1);
-            let s = textureLoad(half_image, at, 0);
-            // Behind a blurred thing, even others in the foreground are background.
-            let is_behind = 1.0 - is_nearer(-s.a, -center.a);
-            behind += vec4(s.rgb, 1.0) * exp(-distance / FILL_SOFTNESS) * is_behind;
-        } else if blur_background {
+        if blur_background {
             let at = clamp(vec2<i32>(floor(in.position.xy - point * background_radius)), vec2(0), size - 1);
             let s = textureLoad(half_image, at, 0);
             let distance = along * background_radius;
@@ -279,11 +296,22 @@ fn gather(in: FullscreenVertexOutput) -> Layers {
     if blur_background {
         out.background = vec4(behind.rgb / behind.a, background_radius);
     }
+
     // One surface that passes from near to far has some of each, adding up to all of the pixel.
     // Past that, the farther part is covered.
     nearer /= max(nearer.a, 1.0);
     let left = min(farther.a, 1.0 - nearer.a);
     out.foreground = nearer + farther * left / max(farther.a, 1e-6);
+
+    // Covered by something nearer than what this pixel shows, or showing the foreground itself.
+    let covered = nearer.a * (1.0 - is_nearer(-center.a, foreground_radius));
+    let outside = smoothstep(0.0, 0.4, covered);
+    out.guessed = max(outside, in_foreground(center.a + 1.0));
+    if out.guessed > 0.0 {
+        let nearness = max(mix(-center.a, foreground_radius, outside), 1.0);
+        let guess = continue_background(in.position.xy, nearness, turn, jitter);
+        out.background = vec4(mix(out.background.rgb, guess, out.guessed), max(out.background.a, out.guessed * 4.0));
+    }
     return out;
 }
 
@@ -295,18 +323,21 @@ fn smooth_layers(in: FullscreenVertexOutput) -> Layers {
     var out: Layers;
     out.background = center;
     out.foreground = textureLoad(foreground, pixel, 0);
+    out.guessed = textureLoad(guessed, pixel, 0).r;
     let largest = textureLoad(tiles, pixel / TILE, 0).xy;
     if max(center.a, largest.x) < 1.0 {
         return out;
     }
     var behind = vec4(center.rgb, 1.0);
     var front = vec4(0.0);
+    var guess = 0.0;
     // Small blurs have little noise, and would be widened.
     let smoothing = smoothstep(1.0, 4.0, largest.x);
     for (var y = -1; y <= 1; y++) {
         for (var x = -1; x <= 1; x++) {
             let at = clamp(pixel + vec2(x, y), vec2(0), size - 1);
             front += textureLoad(foreground, at, 0);
+            guess += textureLoad(guessed, at, 0).r;
             if x != 0 || y != 0 {
                 let b = textureLoad(background, at, 0);
                 behind += vec4(b.rgb, 1.0) * smoothstep(1.0, 4.0, min(b.a, center.a));
@@ -314,6 +345,7 @@ fn smooth_layers(in: FullscreenVertexOutput) -> Layers {
         }
     }
     out.background = vec4(behind.rgb / behind.a, center.a);
+    out.guessed = mix(out.guessed, guess / 9.0, smoothing);
     out.foreground = mix(out.foreground, front / 9.0, smoothing);
     return out;
 }
@@ -356,8 +388,11 @@ fn composite(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
             radius = min(radius, max(blur_radius(pixel + side), 0.0));
         }
     }
-    // How much of the half size background to use.
-    let blurred = max(smoothstep(1.0, 2.0, radius), smoothstep(2.0, 3.0, -radius));
+    // How much of the half size background to use: where it is blurred, and where it is guessed.
+    let blurred = max(
+        max(smoothstep(1.0, 2.0, radius), smoothstep(2.0, 3.0, -radius)),
+        textureSampleLevel(guessed, linear_sampler, in.uv, 0.0).r,
+    );
     var color = original.rgb;
     if blurred < 1.0 {
         color = slight_blur(pixel, original.rgb, radius);
