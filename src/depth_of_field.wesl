@@ -129,7 +129,7 @@ fn prepare(
     if settings.jittered != 0u && radius > 0.0 {
         for (var i = 0; i < 4; i++) {
             let side = select(vec2(0, i * 3 - 7), vec2(i * 3 - 1, 0), i < 2);
-            radius = min(radius, max(blur_radius(texel * 2 + side), 0.0));
+            radius = min(radius, abs(blur_radius(texel * 2 + side)));
         }
     }
     if all(texel < vec2<i32>(textureDimensions(half_image_out))) {
@@ -385,7 +385,7 @@ fn composite(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     if settings.jittered != 0u && radius > 0.0 {
         for (var i = 0; i < 4; i++) {
             let side = select(vec2(0, i * 2 - 5), vec2(i * 2 - 1, 0), i < 2);
-            radius = min(radius, max(blur_radius(pixel + side), 0.0));
+            radius = min(radius, abs(blur_radius(pixel + side)));
         }
     }
     // How much of the half size background to use: where it is blurred, and where it is guessed.

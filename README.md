@@ -44,7 +44,7 @@ the tenth of the image's 16x16 blocks with the most error.
 | Scene | This crate | Worst tenth | Bevy (bokeh) | Worst tenth |
 |---|---|---|---|---|
 | `portrait` | 3.9 | 10.1 | 7.8 | 22.3 |
-| `portrait`, with TAA | 5.7 | 14.4 | 8.5 | 22.1 |
+| `portrait`, with TAA | 5.8 | 14.5 | 8.5 | 22.1 |
 | `night` | 12.0 | 37.7 | 12.7 | 39.7 |
 
 These were rendered with a software Vulkan driver (llvmpipe), whose timings say nothing about a GPU's.
@@ -76,6 +76,13 @@ DOF_OUT=truth DOF_IMPL=truth cargo run --release --example dof_eval --features t
 DOF_OUT=new cargo run --release --example dof_eval --features timing
 DOF_OUT=old DOF_IMPL=old cargo run --release --example dof_eval --features timing
 python3 report/compare.py out/truth.hdr16 out/new.hdr16 out/old.hdr16 --png out/compare.png
+```
+
+The `courtyard` and `courtyard_night` scenes, flight helmets in Sponza, need their models downloaded first:
+
+```
+python3 report/fetch_assets.py
+DOF_SCENE=courtyard_night cargo run --release --example dof_eval --features timing
 ```
 
 To log the GPU time of each:
