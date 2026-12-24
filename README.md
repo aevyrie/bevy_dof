@@ -43,8 +43,8 @@ the tenth of the image's 16x16 blocks with the most error.
 
 | Scene | This crate | Worst tenth | Bevy (bokeh) | Worst tenth |
 |---|---|---|---|---|
-| `portrait` | 3.9 | 10.1 | 7.8 | 22.3 |
-| `portrait`, with TAA | 5.8 | 14.7 | 8.5 | 22.1 |
+| `portrait` | 3.7 | 9.4 | 7.8 | 22.3 |
+| `portrait`, with TAA | 5.7 | 14.4 | 8.5 | 22.1 |
 | `night` | 11.9 | 37.5 | 12.7 | 39.7 |
 
 These were rendered with a software Vulkan driver (llvmpipe), whose timings say nothing about a GPU's.

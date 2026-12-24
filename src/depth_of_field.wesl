@@ -41,6 +41,8 @@ struct DepthOfField {
 
 /// Pixels of the half size image along each side of a tile. Must match `TILE_SIZE` in `lib.rs`.
 const TILE: i32 = 8;
+/// How far the background behind something is averaged over, in pixels.
+const FILL_SOFTNESS: f32 = 1.5;
 const PI: f32 = 3.14159265;
 const GOLDEN_ANGLE: f32 = 2.39996323;
 
@@ -225,7 +227,7 @@ fn gather(in: FullscreenVertexOutput) -> Layers {
     let turn = noise(in.position.xy) * 2.0 * PI;
     let jitter = noise(in.position.yx + 37.0);
     let count = f32(settings.samples);
-    var behind = vec4(center.rgb, 1.0) * select(1.0, 1e-4, hidden);
+    var behind = vec4(center.rgb, 1.0) * select(1.0, 1e-9, hidden);
     behind *= PI / (count * max(background_radius * background_radius, 0.5));
     // The foreground in two parts, so that the nearer can cover the farther.
     var nearer = vec4(0.0);
@@ -241,20 +243,24 @@ fn gather(in: FullscreenVertexOutput) -> Layers {
         let share = edge * edge;
 
         // The image of the aperture is upside down beyond the focus, and upright nearer than it.
-        if blur_background {
+        if hidden {
+            // Continue the background from its nearest visible points, so that it meets what is
+            // outside the edge. These points are denser near this pixel.
+            let distance = along * along * background_radius;
+            let at = clamp(vec2<i32>(floor(in.position.xy - point * along * background_radius)), vec2(0), size - 1);
+            let s = textureLoad(half_image, at, 0);
+            // Behind a blurred thing, even others in the foreground are background.
+            let is_behind = 1.0 - is_nearer(-s.a, -center.a);
+            behind += vec4(s.rgb, 1.0) * exp(-distance / FILL_SOFTNESS) * is_behind;
+        } else if blur_background {
             let at = clamp(vec2<i32>(floor(in.position.xy - point * background_radius)), vec2(0), size - 1);
             let s = textureLoad(half_image, at, 0);
             let distance = along * background_radius;
             // Light from something beyond this pixel is cut off by this pixel's own surface, so it
             // spreads here only as wide as this pixel's blur does.
             let radius = min(max(s.a, 0.0), background_radius);
-            var weight = saturate(radius - distance + 0.5) / max(radius * radius, 0.5);
-            if hidden {
-                weight = 1.0 / (1.0 + distance * distance);
-            }
-            // Behind a blurred thing, even others in the foreground are background.
-            let is_behind = select(1.0 - in_foreground(s.a), 1.0 - is_nearer(-s.a, -center.a), hidden);
-            behind += vec4(s.rgb, 1.0) * weight * share * is_behind * PI / count;
+            let weight = saturate(radius - distance + 0.5) / max(radius * radius, 0.5);
+            behind += vec4(s.rgb, 1.0) * weight * share * (1.0 - in_foreground(s.a)) * PI / count;
         }
         if blur_foreground {
             let at = clamp(vec2<i32>(floor(in.position.xy + point * foreground_radius)), vec2(0), size - 1);
@@ -314,7 +320,7 @@ fn smooth_layers(in: FullscreenVertexOutput) -> Layers {
 
 /// Blurs what is almost in focus, by up to a few pixels, at full resolution.
 fn slight_blur(pixel: vec2<i32>, sharp: vec3<f32>, radius: f32) -> vec3<f32> {
-    if radius < 0.25 {
+    if abs(radius) < 0.25 {
         return sharp;
     }
     let size = vec2<i32>(textureDimensions(source));
@@ -325,8 +331,11 @@ fn slight_blur(pixel: vec2<i32>, sharp: vec3<f32>, radius: f32) -> vec3<f32> {
         let along = select(0.55, 0.95, i >= 4) * reach;
         let angle = select(f32(i) * PI / 2.0 + PI / 4.0, f32(i) * PI / 4.0, i >= 4);
         let at = clamp(pixel + vec2<i32>(round(vec2(cos(angle), sin(angle)) * along)), vec2(0), size - 1);
-        let spread = min(abs(blur_radius(at)) * 2.0, reach);
-        sum += vec4(finite(textureLoad(source, at, 0).rgb), 1.0) * saturate(spread - along + 0.5);
+        let other = blur_radius(at);
+        let spread = min(abs(other) * 2.0, reach);
+        // Something much nearer is in the foreground layer, which goes over this.
+        let not_nearer = saturate(2.0 + other / max(-radius, 1.0));
+        sum += vec4(finite(textureLoad(source, at, 0).rgb), 1.0) * saturate(spread - along + 0.5) * not_nearer;
     }
     return sum.rgb / sum.a;
 }
@@ -351,7 +360,7 @@ fn composite(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     let blurred = max(smoothstep(1.0, 2.0, radius), smoothstep(2.0, 3.0, -radius));
     var color = original.rgb;
     if blurred < 1.0 {
-        color = slight_blur(pixel, original.rgb, abs(radius));
+        color = slight_blur(pixel, original.rgb, radius);
     }
     if blurred > 0.0 {
         // Bilinear, without the texels that aren't blurred: those are of something in focus.
