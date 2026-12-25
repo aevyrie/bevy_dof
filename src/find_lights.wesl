@@ -26,6 +26,8 @@ const DRAWN_RADII: vec2<f32> = vec2(2.0, 4.0);
 /// How much brighter than what is around it a light is, from the first, where some of it is taken,
 /// to the second, where all is.
 const CONTRAST: vec2<f32> = vec2(1.0, 3.0);
+/// How bright a disc is, from the first, where some of it is drawn, to the second, where all is.
+const VISIBLE: vec2<f32> = vec2(0.01, 0.03);
 
 /// The middle of the light that this pixel has a part of, and how wide it is. Drawn at the pixels' own
 /// centers instead, the parts of one light would be discs beside each other, and the faint ones would
@@ -74,7 +76,10 @@ fn find_lights(@builtin(global_invocation_id) id: vec3<u32>) {
         let around = sum.rgb / sum.a;
         let excess = max(center.rgb - around, vec3(0.0));
         let contrast = luminance(excess) / (luminance(around) + 0.02);
-        let share = large_enough * smoothstep(CONTRAST.x, CONTRAST.y, contrast);
+        var share = large_enough * smoothstep(CONTRAST.x, CONTRAST.y, contrast);
+        // A disc this faint has no edge to see, so leave it to the gather, which costs less.
+        let disc = luminance(excess) * share / (PI * center.a * center.a);
+        share *= smoothstep(VISIBLE.x, VISIBLE.y, disc);
         if share > 0.0 {
             let index = atomicAdd(&draw_arguments.instance_count, 1u);
             if index < arrayLength(&lights) {
