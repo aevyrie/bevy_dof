@@ -632,7 +632,9 @@ fn polish_floor(
 
 fn view_from() -> Transform {
     if CONFIG.scene.in_courtyard() {
-        return Transform::from_xyz(5.0, 1.5, -0.2).looking_at(Vec3::new(2.4, 1.4, -0.2), Vec3::Y);
+        // High enough that the lights stay above the helmet in focus.
+        return Transform::from_xyz(4.93, 1.87, -0.2)
+            .looking_at(Vec3::new(2.4, 1.5, -0.2), Vec3::Y);
     }
     Transform::from_xyz(0.0, 0.6, 4.0).looking_at(Vec3::new(0.0, 0.38, 0.0), Vec3::Y)
 }
