@@ -65,6 +65,7 @@ pub struct DepthOfFieldPipelines {
     composite_shader: Handle<Shader>,
     fullscreen_shader: FullscreenShader,
     pub(crate) linear_sampler: Sampler,
+    pub(crate) nearest_sampler: Sampler,
 }
 
 impl DepthOfFieldPipelines {
@@ -166,6 +167,13 @@ pub(crate) fn init_pipelines(
             ShaderStages::COMPUTE,
             ((7, linear_sampler()),),
         ));
+        if !multisampled {
+            // Depth can't be read through a sampler that filters.
+            entries.extend_from_slice(&BindGroupLayoutEntries::with_indices(
+                ShaderStages::COMPUTE,
+                ((8, sampler(SamplerBindingType::NonFiltering)),),
+            ));
+        }
         if kind == DownsampleKind::WithMotion {
             defs.push("MOTION_VECTORS".into());
             entries.extend_from_slice(&BindGroupLayoutEntries::with_indices(
@@ -448,6 +456,10 @@ pub(crate) fn init_pipelines(
             label: Some("dof_linear_sampler"),
             mag_filter: FilterMode::Linear,
             min_filter: FilterMode::Linear,
+            ..default()
+        }),
+        nearest_sampler: device.create_sampler(&SamplerDescriptor {
+            label: Some("dof_nearest_sampler"),
             ..default()
         }),
     });

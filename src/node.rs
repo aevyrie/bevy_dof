@@ -137,6 +137,12 @@ pub fn depth_of_field(
         7,
         &pipelines.linear_sampler,
     ),)));
+    if !multisampled {
+        downsample_entries.extend_from_slice(&BindGroupEntries::with_indices(((
+            8,
+            &pipelines.nearest_sampler,
+        ),)));
+    }
     if let Some((history, motion_vectors)) = temporal {
         downsample_entries.extend_from_slice(&BindGroupEntries::with_indices((
             (5, motion_vectors),
