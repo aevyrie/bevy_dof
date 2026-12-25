@@ -27,9 +27,10 @@ const MIN_BRIGHTNESS: f32 = 1e-4;
 const LIGHT_CONTRAST: vec2<f32> = vec2(4.0, 8.0);
 /// It is this bright too, where 1 is about white, as an edge between black and white isn't a light.
 const LIGHT_BRIGHTNESS: vec2<f32> = vec2(4.0, 8.0);
-/// It was there before if the history has this share of its brightness. The history is less than all
-/// of it, as it is less sharp.
-const LASTING_SHARE: vec2<f32> = vec2(0.2, 0.4);
+/// It was there before if the history has this share of its brightness. A speck that was there for
+/// one frame leaves much less, as bright colors count little in the average. A light that moves
+/// leaves less than all of it, as the history is less sharp.
+const LASTING_SHARE: vec2<f32> = vec2(0.02, 0.08);
 /// The most that a light is brightened to match how bright it was.
 const MAX_GAIN: f32 = 2.0;
 
@@ -113,7 +114,13 @@ fn temporal_filter(@builtin(global_invocation_id) id: vec3<u32>) {
 
     // What isn't like anything here now has changed or was covered.
     let before = clamp(sample_history(uv), low, high);
-    let average = mix(vec4(center.rgb, brightness), before, HISTORY_WEIGHT);
+    // The brighter a color is, the less it counts, after Karis, "High Quality Temporal
+    // Supersampling" (SIGGRAPH 2014). Otherwise a speck that is there for one frame, as noisy
+    // reflections of lights have, would still be a visible disc.
+    let weight = (1.0 - HISTORY_WEIGHT) / (1.0 + luminance(center.rgb));
+    let weight_before = HISTORY_WEIGHT / (1.0 + luminance(before.rgb));
+    let color_average = (center.rgb * weight + before.rgb * weight_before) / (weight + weight_before);
+    let average = vec4(color_average, mix(brightness, before.a, HISTORY_WEIGHT));
     textureStore(new_history, texel, vec4(average.rgb, max(average.a, MIN_BRIGHTNESS)));
 
     // The average is resampled every frame, which smears small things. So a light that was here
