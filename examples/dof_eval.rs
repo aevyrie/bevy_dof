@@ -1,10 +1,14 @@
-//! Evaluation scenes for depth of field: this crate's, Bevy's own, and a ground truth.
+//! Evaluation scenes for depth of field: this crate's, Bevy's own, and a ground truth. For how to use
+//! the crate, see the `depth_of_field` example instead.
+//!
+//! These environment variables change what it does:
 //!
 //! - `DOF_SCENE`: `portrait` (a subject in focus between things near and far, by day, the default)
 //!   `night` (the same, dark, before many small bright lights), or `plain` (by day, without the
 //!   checks, which shows whether edges are smooth by themselves). `courtyard` and
 //!   `courtyard_night` are less artificial: flight helmets in Sponza, by day, and by night under
-//!   strings of lights, with ambient occlusion, contact shadows and reflections. They need `report/fetch_assets.py` run first.
+//!   strings of lights, with ambient occlusion, contact shadows and reflections. They need
+//!   `report/fetch_assets.py` run first.
 //! - `DOF_IMPL`: `new` (this crate, the default), `old` (Bevy's, in its bokeh mode), `off`, or
 //!   `truth`: the average of `DOF_LENS` views (256 by default) from points across the lens.
 //! - `DOF_OUT=name`: renders offscreen without a window, saves `out/<name>.hdr16` and exits. That is
@@ -15,7 +19,8 @@
 //! - `DOF_FRAMES=n`: saves n frames in a row, as `<name>-0`, `<name>-1` and so on.
 //! - `DOF_ORBIT=1`: over those frames, the camera swings to both sides around what is in focus.
 //!   `DOF_DOLLY=1`: it moves toward it, and the focus follows (with this crate's depth of field).
-//! - `DOF_TAA=1`: temporal antialiasing. `DOF_MSAA=1`: 4x MSAA.
+//! - `DOF_TAA=1`: temporal antialiasing. The ground truth is antialiased by the average instead.
+//!   `DOF_MSAA=1`: 4x MSAA.
 //! - `DOF_FSTOP`, `DOF_FOCUS`, `DOF_BLADES`, `DOF_SAMPLES`, `DOF_MAX_BLUR`: settings.
 //! - `DOF_TIMING=1`: renders offscreen without saving, and logs the GPU time of depth of field every
 //!   120 frames, for `DOF_FRAMES` frames, 600 by default.
@@ -23,11 +28,11 @@
 use bevy::{
     anti_alias::taa::TemporalAntiAliasing,
     app::ScheduleRunnerPlugin,
-    asset::RenderAssetUsages,
+    asset::{RecursiveDependencyLoadState, RenderAssetUsages},
     camera::{CameraProjection, Hdr, RenderTarget, SubCameraView},
     core_pipeline::tonemapping::Tonemapping,
-    image::{ImageAddressMode, ImageFilterMode, ImageSampler, ImageSamplerDescriptor},
-    math::Vec3A,
+    image::{ImageAddressMode, ImageFilterMode, ImageSampler, ImageSamplerDescriptor, ToExtents},
+    math::{Affine2, Vec3A, ops},
     pbr::{
         ContactShadows, DefaultOpaqueRendererMethod, ScreenSpaceAmbientOcclusion,
         ScreenSpaceReflections,
@@ -36,28 +41,143 @@ use bevy::{
     prelude::*,
     render::{
         RenderPlugin,
-        render_resource::{Extent3d, TextureDimension, TextureFormat, TextureUsages},
-        settings::{WgpuFeatures, WgpuSettings},
+        render_resource::{TextureDimension, TextureFormat, TextureUsages},
         view::screenshot::{Screenshot, ScreenshotCaptured},
     },
+    window::ExitCondition,
     winit::WinitPlugin,
 };
 use bevy_dof::{DepthOfField, DepthOfFieldPlugin};
 use std::{
     f32::consts::PI,
+    str::FromStr,
     sync::{
-        Mutex,
+        LazyLock, Mutex,
         atomic::{AtomicU32, Ordering},
     },
     time::Duration,
 };
 
-fn setting<T: std::str::FromStr>(key: &str) -> Option<T> {
-    std::env::var(key).ok()?.parse().ok()
+/// What the environment variables ask for.
+struct Config {
+    scene: Scene,
+    implementation: Impl,
+    out: Option<String>,
+    size: UVec2,
+    frames: u32,
+    lens_views: u32,
+    orbit: bool,
+    dolly: bool,
+    taa: bool,
+    msaa: bool,
+    timing: bool,
+    lens: DepthOfField,
+}
+
+static CONFIG: LazyLock<Config> = LazyLock::new(Config::from_env);
+
+impl Config {
+    fn from_env() -> Self {
+        let scene = match text("DOF_SCENE").as_deref() {
+            None | Some("portrait") => Scene::Portrait,
+            Some("night") => Scene::Night,
+            Some("plain") => Scene::Plain,
+            Some("courtyard") => Scene::Courtyard,
+            Some("courtyard_night") => Scene::CourtyardNight,
+            Some(other) => panic!("DOF_SCENE: there is no scene `{other}`"),
+        };
+        let implementation = match text("DOF_IMPL").as_deref() {
+            None | Some("new") => Impl::New,
+            Some("old") => Impl::Old,
+            Some("off") => Impl::Off,
+            Some("truth") => Impl::Truth,
+            Some(other) => panic!("DOF_IMPL: there is no implementation `{other}`"),
+        };
+        let size = text("DOF_SIZE").map_or(UVec2::new(1280, 720), |size| {
+            let (width, height) = size.split_once('x').expect("DOF_SIZE isn't like 1280x720");
+            UVec2::new(parse("DOF_SIZE", width), parse("DOF_SIZE", height))
+        });
+        let timing = flag("DOF_TIMING");
+        let defaults = DepthOfField::default();
+        let config = Self {
+            scene,
+            implementation,
+            out: text("DOF_OUT"),
+            size,
+            frames: setting("DOF_FRAMES", if timing { 600 } else { 1 }),
+            lens_views: setting("DOF_LENS", 256),
+            orbit: flag("DOF_ORBIT"),
+            dolly: flag("DOF_DOLLY"),
+            taa: flag("DOF_TAA"),
+            msaa: flag("DOF_MSAA"),
+            timing,
+            lens: DepthOfField {
+                focal_distance: setting("DOF_FOCUS", if scene.in_courtyard() { 2.6 } else { 4.0 }),
+                aperture_f_stops: setting("DOF_FSTOP", 1.4),
+                sensor_height: SENSOR_HEIGHT,
+                blades: setting("DOF_BLADES", 0),
+                samples: setting("DOF_SAMPLES", defaults.samples),
+                max_blur: setting("DOF_MAX_BLUR", defaults.max_blur),
+                ..defaults
+            },
+        };
+        assert!(
+            !(config.taa && config.msaa),
+            "DOF_TAA and DOF_MSAA don't go together"
+        );
+        assert!(
+            implementation != Impl::Truth || config.out.is_some(),
+            "DOF_IMPL=truth needs DOF_OUT"
+        );
+        config
+    }
+
+    /// Whether there is no window.
+    fn offscreen(&self) -> bool {
+        self.timing || self.out.is_some()
+    }
+}
+
+/// An environment variable, or `None` if it is empty or not set.
+fn text(key: &str) -> Option<String> {
+    std::env::var(key).ok().filter(|value| !value.is_empty())
+}
+
+fn parse<T: FromStr>(key: &str, value: &str) -> T {
+    value
+        .parse()
+        .unwrap_or_else(|_| panic!("{key}: `{value}` isn't a number it takes"))
+}
+
+fn setting<T: FromStr>(key: &str, default: T) -> T {
+    text(key).map_or(default, |value| parse(key, &value))
 }
 
 fn flag(key: &str) -> bool {
-    std::env::var(key).is_ok_and(|v| !v.is_empty() && v != "0")
+    match text(key).as_deref() {
+        None | Some("0") => false,
+        Some("1") => true,
+        Some(other) => panic!("{key}: `{other}` is neither 0 nor 1"),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Scene {
+    Portrait,
+    Night,
+    Plain,
+    Courtyard,
+    CourtyardNight,
+}
+
+impl Scene {
+    fn in_courtyard(self) -> bool {
+        matches!(self, Self::Courtyard | Self::CourtyardNight)
+    }
+
+    fn at_night(self) -> bool {
+        matches!(self, Self::Night | Self::CourtyardNight)
+    }
 }
 
 #[derive(Resource, Clone, Copy, PartialEq, Debug)]
@@ -80,32 +200,15 @@ const SENSOR_HEIGHT: f32 = 0.024;
 struct Offscreen(Handle<Image>);
 
 fn main() {
-    let timing = flag("DOF_TIMING");
-    let offscreen = timing || std::env::var("DOF_OUT").is_ok();
-    let implementation = match std::env::var("DOF_IMPL").as_deref() {
-        Ok("old") => Impl::Old,
-        Ok("off") => Impl::Off,
-        Ok("truth") => Impl::Truth,
-        _ => Impl::New,
-    };
     let mut plugins = DefaultPlugins.set(RenderPlugin {
-        synchronous_pipeline_compilation: offscreen,
-        render_creation: WgpuSettings {
-            features: if timing {
-                WgpuFeatures::TIMESTAMP_QUERY
-            } else {
-                WgpuFeatures::empty()
-            },
-            ..default()
-        }
-        .into(),
+        synchronous_pipeline_compilation: CONFIG.offscreen(),
         ..default()
     });
-    if offscreen {
+    if CONFIG.offscreen() {
         plugins = plugins
             .set(WindowPlugin {
                 primary_window: None,
-                exit_condition: bevy::window::ExitCondition::DontExit,
+                exit_condition: ExitCondition::DontExit,
                 ..default()
             })
             .disable::<WinitPlugin>()
@@ -113,16 +216,17 @@ fn main() {
     }
     let mut app = App::new();
     app.add_plugins((plugins, DepthOfFieldPlugin))
-        .insert_resource(implementation)
+        .insert_resource(CONFIG.implementation)
         .init_resource::<Loading>()
         .insert_resource(ClearColor(Color::BLACK))
         .insert_resource(GlobalAmbientLight::NONE)
-        .add_systems(Startup, setup);
-    if in_courtyard() {
+        .add_systems(Startup, setup)
+        .add_systems(Update, stop_if_not_found);
+    if CONFIG.scene.in_courtyard() {
         app.insert_resource(DefaultOpaqueRendererMethod::deferred())
             .add_systems(Update, polish_floor);
     }
-    if offscreen {
+    if CONFIG.offscreen() {
         app.add_systems(
             Update,
             (move_camera, move_over_lens, capture).run_if(loaded),
@@ -131,11 +235,6 @@ fn main() {
         app.add_systems(Update, controls);
     }
     app.run();
-}
-
-/// Whether the scene is one of those in Sponza.
-fn in_courtyard() -> bool {
-    std::env::var("DOF_SCENE").is_ok_and(|s| s.starts_with("courtyard"))
 }
 
 /// What has to load before the first frame counts.
@@ -149,16 +248,16 @@ fn loaded(loading: Res<Loading>, assets: Res<AssetServer>) -> bool {
         .all(|asset| assets.is_loaded_with_dependencies(asset))
 }
 
-fn lens() -> DepthOfField {
-    let focus = if in_courtyard() { 2.6 } else { 4.0 };
-    DepthOfField {
-        focal_distance: setting("DOF_FOCUS").unwrap_or(focus),
-        aperture_f_stops: setting("DOF_FSTOP").unwrap_or(1.4),
-        sensor_height: SENSOR_HEIGHT,
-        blades: setting("DOF_BLADES").unwrap_or(0),
-        samples: setting("DOF_SAMPLES").unwrap_or(DepthOfField::default().samples),
-        max_blur: setting("DOF_MAX_BLUR").unwrap_or(DepthOfField::default().max_blur),
-        ..default()
+fn stop_if_not_found(loading: Res<Loading>, assets: Res<AssetServer>) {
+    for asset in &loading.0 {
+        if let RecursiveDependencyLoadState::Failed(error) =
+            assets.recursive_dependency_load_state(asset)
+        {
+            error!("{error}");
+            error!("Run report/fetch_assets.py to download the models.");
+            // `AppExit` would render one more frame, and count as a success for the runner.
+            std::process::exit(1);
+        }
     }
 }
 
@@ -174,7 +273,6 @@ fn builtin_lens(lens: &DepthOfField, width: f32) -> builtin::DepthOfField {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn setup(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
@@ -185,14 +283,7 @@ fn setup(
     assets: Res<AssetServer>,
     mut loading: ResMut<Loading>,
 ) {
-    let night = std::env::var("DOF_SCENE").is_ok_and(|s| s == "night");
-    let (width, height) = std::env::var("DOF_SIZE")
-        .ok()
-        .and_then(|s| {
-            let (w, h) = s.split_once('x')?;
-            Some((w.parse().ok()?, h.parse().ok()?))
-        })
-        .unwrap_or((1280, 720));
+    let night = CONFIG.scene.at_night();
 
     let mut camera = commands.spawn((
         Camera3d::default(),
@@ -202,33 +293,29 @@ fn setup(
             ..default()
         }),
         view_from(),
-        if flag("DOF_MSAA") {
+        if CONFIG.msaa {
             Msaa::Sample4
         } else {
             Msaa::Off
         },
     ));
-    if flag("DOF_TAA") {
+    if CONFIG.taa && *implementation != Impl::Truth {
         camera.insert(TemporalAntiAliasing::default());
     }
-    let lens = lens();
+    let lens = CONFIG.lens;
     match *implementation {
         Impl::New => {
             camera.insert(lens);
         }
         Impl::Old => {
-            camera.insert(builtin_lens(&lens, width as f32));
+            camera.insert(builtin_lens(&lens, CONFIG.size.x as f32));
         }
         _ => {}
     }
     let camera_entity = camera.id();
     if windows.is_empty() {
         let mut image = Image::new_fill(
-            Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
+            CONFIG.size.to_extents(),
             TextureDimension::D2,
             &[0; 8],
             TextureFormat::Rgba16Float,
@@ -242,7 +329,7 @@ fn setup(
         commands.insert_resource(Offscreen(image));
     }
 
-    if in_courtyard() {
+    if CONFIG.scene.in_courtyard() {
         courtyard(
             &mut commands,
             camera_entity,
@@ -267,11 +354,7 @@ fn setup(
             })
             .collect();
         let mut image = Image::new(
-            Extent3d {
-                width: size,
-                height: size,
-                depth_or_array_layers: 1,
-            },
+            UVec2::splat(size).to_extents(),
             TextureDimension::D2,
             pixels,
             TextureFormat::Rgba8UnormSrgb,
@@ -297,12 +380,12 @@ fn setup(
     let blue = paint(Color::srgb(0.1, 0.25, 0.7));
     let green = paint(Color::srgb(0.15, 0.5, 0.2));
     let white = paint(Color::srgb(0.85, 0.85, 0.8));
-    let plain = std::env::var("DOF_SCENE").is_ok_and(|s| s == "plain");
+    let plain = CONFIG.scene == Scene::Plain;
     let checked = |color: Color, repeat: f32| StandardMaterial {
         base_color: color,
         base_color_texture: (!plain).then(|| fine.clone()),
         perceptual_roughness: 0.9,
-        uv_transform: bevy::math::Affine2::from_scale(Vec2::splat(repeat)),
+        uv_transform: Affine2::from_scale(Vec2::splat(repeat)),
         ..default()
     };
     let floor = materials.add(checked(Color::srgb(0.7, 0.65, 0.6), 10.0));
@@ -402,7 +485,6 @@ fn setup(
         DirectionalLight {
             illuminance: if night { 400.0 } else { 9000.0 },
             shadow_maps_enabled: true,
-            contact_shadows_enabled: in_courtyard(),
             ..default()
         },
         Transform::from_xyz(-3.0, 5.0, 4.0).looking_at(Vec3::ZERO, Vec3::Y),
@@ -422,7 +504,7 @@ fn courtyard(
     assets: &AssetServer,
     loading: &mut Loading,
 ) {
-    let night = std::env::var("DOF_SCENE").is_ok_and(|s| s.ends_with("night"));
+    let night = CONFIG.scene.at_night();
     let sponza = assets.load(GltfAssetLabel::Scene(0).from_asset("models/Sponza/Sponza.gltf"));
     let helmet =
         assets.load(GltfAssetLabel::Scene(0).from_asset("models/FlightHelmet/FlightHelmet.gltf"));
@@ -474,7 +556,7 @@ fn courtyard(
             DirectionalLight {
                 illuminance: 20_000.0,
                 shadow_maps_enabled: true,
-                contact_shadows_enabled: in_courtyard(),
+                contact_shadows_enabled: true,
                 ..default()
             },
             Transform::default().looking_to(Vec3::new(-0.45, -1.0, 0.1), Vec3::Y),
@@ -522,7 +604,7 @@ fn courtyard(
             intensity: 350_000.0,
             range: 6.0,
             shadow_maps_enabled: true,
-            contact_shadows_enabled: in_courtyard(),
+            contact_shadows_enabled: true,
             ..default()
         },
         Transform::from_xyz(4.6, 2.2, -1.3),
@@ -549,7 +631,7 @@ fn polish_floor(
 }
 
 fn view_from() -> Transform {
-    if in_courtyard() {
+    if CONFIG.scene.in_courtyard() {
         return Transform::from_xyz(5.0, 1.5, -0.2).looking_at(Vec3::new(2.4, 1.4, -0.2), Vec3::Y);
     }
     Transform::from_xyz(0.0, 0.6, 4.0).looking_at(Vec3::new(0.0, 0.38, 0.0), Vec3::Y)
@@ -573,8 +655,8 @@ fn aperture_point(i: u32, blades: u32) -> Vec2 {
         }
         let half_side = PI / blades as f32;
         let from_middle = p.to_angle().rem_euclid(2.0 * half_side) - half_side;
-        let same_area = (half_side / (half_side.sin() * half_side.cos())).sqrt();
-        p.length() <= same_area * half_side.cos() / from_middle.cos()
+        let same_area = (half_side / (ops::sin(half_side) * ops::cos(half_side))).sqrt();
+        p.length() <= same_area * ops::cos(half_side) / ops::cos(from_middle)
     };
     (1..)
         .map(|k| (Vec2::new(halton(k, 2), halton(k, 3)) * 2.0 - 1.0) * 1.6)
@@ -589,6 +671,8 @@ struct OffCenter {
     base: PerspectiveProjection,
     offset: Vec2,
     focus: f32,
+    /// Moves the image, by less than a pixel, in normalized device coordinates.
+    jitter: Vec2,
 }
 
 impl CameraProjection for OffCenter {
@@ -596,6 +680,8 @@ impl CameraProjection for OffCenter {
         let mut m = self.base.get_clip_from_view();
         m.z_axis.x -= m.x_axis.x * self.offset.x / self.focus;
         m.z_axis.y -= m.y_axis.y * self.offset.y / self.focus;
+        m.z_axis.x -= self.jitter.x;
+        m.z_axis.y -= self.jitter.y;
         m
     }
     fn get_clip_from_view_for_sub(&self, _: &SubCameraView) -> Mat4 {
@@ -617,18 +703,17 @@ fn move_camera(
     camera: Single<(&mut Transform, Option<&mut DepthOfField>), With<Camera3d>>,
     mut frame: Local<i32>,
 ) {
-    let count: f32 = setting("DOF_FRAMES").unwrap_or(1.0);
-    let done = (*frame - WARM_UP as i32) as f32 / count;
+    let done = (*frame - WARM_UP as i32) as f32 / CONFIG.frames as f32;
     *frame += 1;
     let mut from = view_from();
-    let focus = lens().focal_distance;
+    let focus = CONFIG.lens.focal_distance;
     let subject = from.translation + from.forward() * focus;
     let (mut transform, depth_of_field) = camera.into_inner();
-    if flag("DOF_ORBIT") {
-        let angle = 8.0_f32.to_radians() * (2.0 * PI * done).sin();
+    if CONFIG.orbit {
+        let angle = 8.0_f32.to_radians() * ops::sin(2.0 * PI * done);
         from.rotate_around(subject, Quat::from_rotation_y(angle));
         *transform = from;
-    } else if flag("DOF_DOLLY") {
+    } else if CONFIG.dolly {
         let distance = focus * 1.5_f32.lerp(0.7, EaseFunction::SmoothStep.sample_clamped(done));
         from.translation = subject - from.forward() * distance;
         *transform = from;
@@ -642,23 +727,30 @@ fn move_camera(
 fn move_over_lens(
     mut camera: Single<(&mut Transform, &mut Projection), With<Camera3d>>,
     implementation: Res<Impl>,
-    offscreen: Res<Offscreen>,
-    images: Res<Assets<Image>>,
     mut frame: Local<u32>,
 ) {
     *frame += 1;
     if *implementation != Impl::Truth {
         return;
     }
-    let lens = lens();
-    let focal_length = SENSOR_HEIGHT / (2.0 * (FOV / 2.0).tan());
-    let radius = focal_length / (2.0 * lens.aperture_f_stops);
+    let lens = CONFIG.lens;
+    // As for a thin lens that has the field of view when focused at infinity, which is what both
+    // implementations assume.
+    let focal_length = SENSOR_HEIGHT / (2.0 * ops::tan(FOV / 2.0));
+    let radius = focal_length / (2.0 * lens.aperture_f_stops) * lens.focal_distance
+        / (lens.focal_distance - focal_length);
     let point = frame.saturating_sub(WARM_UP + 1);
     let offset = aperture_point(point, lens.blades) * radius;
+    let size = CONFIG.size.as_vec2();
+    let jitter = if CONFIG.taa {
+        // Unrelated to the point of the lens, which uses bases 2 and 3.
+        (Vec2::new(halton(point + 1, 5), halton(point + 1, 7)) * 2.0 - 1.0) / size
+    } else {
+        Vec2::ZERO
+    };
     let from = view_from();
     let (transform, projection) = &mut *camera;
     **transform = from.with_translation(from.transform_point(offset.extend(0.0)));
-    let size = images.get(&offscreen.0).unwrap().size_f32();
     **projection = Projection::custom(OffCenter {
         base: PerspectiveProjection {
             fov: FOV,
@@ -667,6 +759,7 @@ fn move_over_lens(
         },
         offset,
         focus: lens.focal_distance,
+        jitter,
     });
 }
 
@@ -683,17 +776,17 @@ fn capture(
 ) {
     *frame += 1;
     let now = *frame - 1;
-    if flag("DOF_TIMING") {
-        if now >= setting("DOF_FRAMES").unwrap_or(600) {
+    if CONFIG.timing {
+        if now >= WARM_UP + CONFIG.frames {
             exit.write(AppExit::Success);
         }
         return;
     }
     let truth = *implementation == Impl::Truth;
     let count: u32 = if truth {
-        setting("DOF_LENS").unwrap_or(256)
+        CONFIG.lens_views
     } else {
-        setting("DOF_FRAMES").unwrap_or(1)
+        CONFIG.frames
     };
     if CAPTURED.load(Ordering::Acquire) == count {
         exit.write(AppExit::Success);
@@ -708,7 +801,7 @@ fn capture(
         .observe(move |captured: On<ScreenshotCaptured>| {
             let image = &captured.image;
             let data = image.data.as_deref().unwrap_or_default();
-            let name = std::env::var("DOF_OUT").unwrap();
+            let name = CONFIG.out.as_deref().unwrap();
             if truth {
                 let mut sum = SUM.lock().unwrap();
                 sum.resize(data.len() / 2, 0.0);
@@ -720,10 +813,10 @@ fn capture(
                         .iter()
                         .flat_map(|s| half::f16::from_f32(s / count as f32).to_le_bytes())
                         .collect();
-                    save(&name, image.size(), &mean);
+                    save(name, image.size(), &mean);
                 }
             } else if count == 1 {
-                save(&name, image.size(), data);
+                save(name, image.size(), data);
             } else {
                 save(&format!("{name}-{index}"), image.size(), data);
             }
@@ -749,7 +842,7 @@ fn controls(
     mut implementation: ResMut<Impl>,
     mut settings: Local<Option<DepthOfField>>,
 ) {
-    let settings = settings.get_or_insert_with(lens);
+    let settings = settings.get_or_insert(CONFIG.lens);
     if keys.just_pressed(KeyCode::Space) {
         *implementation = match *implementation {
             Impl::New => Impl::Old,
@@ -762,7 +855,7 @@ fn controls(
     }
     let step = |up, down| {
         let by = keys.pressed(up) as i32 - keys.pressed(down) as i32;
-        (by as f32 * time.delta_secs()).exp()
+        ops::exp(by as f32 * time.delta_secs())
     };
     settings.focal_distance *= step(KeyCode::ArrowUp, KeyCode::ArrowDown);
     settings.aperture_f_stops *= step(KeyCode::ArrowRight, KeyCode::ArrowLeft);

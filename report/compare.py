@@ -57,6 +57,9 @@ if __name__ == "__main__":
     truth = load(args.truth)
     images = [truth] + [load(path) for path in args.images]
     for path, image in zip(args.images, images[1:]):
+        if image.shape != truth.shape:
+            sizes = [f"{i.shape[1]}x{i.shape[0]}" for i in (image, truth)]
+            parser.error(f"{path} is {sizes[0]}, but {args.truth} is {sizes[1]}")
         whole, worst = error(shown(image), shown(truth))
         light = image.sum() / truth.sum()
         print(f"{path:32} error {whole:5.2f}   worst tenth {worst:5.2f}   light {100 * light:5.1f}%")

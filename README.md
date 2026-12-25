@@ -9,7 +9,7 @@ field:
 
 - blurred things in the foreground blur past their outlines, over what is behind them;
 - things in focus don't bleed into the blurred background;
-- the aperture can be round or have any number of blades, and turns upside down beyond the focus, as in a lens.
+- the aperture can be round or have any number of blades, and turns upside down nearer than the focus, as in a lens.
 
 ![Crops of the ground truth, this crate and Bevy's bokeh mode](report/images/edges.jpg)
 
@@ -29,7 +29,8 @@ App::new().add_plugins((DefaultPlugins, DepthOfFieldPlugin))
 ```
 
 Then add `bevy_dof::DepthOfField` to a camera, instead of Bevy's own `DepthOfField`. Don't use both on one camera. The
-same focal distance, f-number and sensor height give the same amount of blur in both.
+same focal distance, f-number and sensor height give the same amount of blur in both. When the camera cuts to another
+view, set `reset` for that frame.
 
 Bevy is pinned to `main` at `277894e17`, the same commit as `bevy_lens_flare`; your app must use the same Bevy.
 
@@ -40,61 +41,65 @@ smear.
 
 ## Results
 
-The ground truth is the average of 256 views from points across the lens (2048 for `night`), each a full render. Errors are the root mean
-square difference of the tonemapped images, on a scale of 0 to 255, at 1280x720 with 48 samples. The worst tenth is over
-the tenth of the image's 16x16 blocks with the most error.
+The ground truth is the average of 256 views from points across the lens (2048 for `night`), each a full render. Errors
+are the root mean square difference of the tonemapped images, on a scale of 0 to 255, at 1280x720 with 48 samples. The
+worst tenth is over the tenth of the image's 16x16 blocks with the most error.
 
 | Scene | This crate | Worst tenth | Bevy (bokeh) | Worst tenth |
 |---|---|---|---|---|
-| `portrait` | 3.9 | 10.1 | 7.8 | 22.3 |
-| `portrait`, with TAA | 5.5 | 12.9 | 8.5 | 22.1 |
-| `night` | 7.1 | 22.3 | 12.2 | 38.1 |
+| `portrait` | 3.8 | 10.0 | 7.8 | 22.3 |
+| `portrait`, with TAA | 5.4 | 11.9 | 8.1 | 21.1 |
+| `night` | 6.5 | 20.3 | 12.0 | 37.4 |
 
 These were rendered with a software Vulkan driver (llvmpipe), whose timings say nothing about a GPU's.
 
 ## Limitations
 
-- Small bright things are each drawn as an image of the aperture, up to 32768 half size pixels of them. Past that, the
-  rest are sampled like everything else, which is grainy. What many of them cost on a GPU hasn't been measured.
+- Small bright things are each drawn as an image of the aperture, up to an eighth of the half size image's pixels.
+  Past that, the rest are sampled like everything else, which is grainy. What many of them cost on a GPU hasn't been measured.
 - What a blurred thing in the foreground hides is guessed from what is around it. So that no line shows at its edge, the
   background just outside the edge fades to the guess too, and loses some detail there.
-- Without motion vectors, or with MSAA, glints smaller than a pixel flicker, each as a whole disc. With them, small
-  lights get dimmer while they move: by about a tenth in one test.
+- Without motion vectors, or with MSAA, glints smaller than a pixel flicker, each as a whole disc. With motion vectors and
+  without MSAA, small lights get dimmer while they move: by about a tenth in one test.
 - Transparent things blur like what is behind them.
-- Custom projections get no blur, and WebGL2 isn't supported.
+- The image comes out opaque, so it can't be used on a camera that is drawn over another's image.
+- Custom projections get no blur. WebGL2 and DLSS aren't supported.
 - `bevy_lens_flare` recognizes only Bevy's own depth of field, so with this one, and no temporal antialiasing or motion
   blur of Bevy's, it adds its flares before the blur.
 
-## Example
+## Examples
 
 ```
-cargo run --release --example dof_eval --features timing
+cargo run --release --example depth_of_field
 ```
 
-Space switches between this crate, Bevy's and none, up and down move the focus, and left and right change the f-number.
-The scenes and settings are in `examples/dof_eval.rs`. To compare with the ground truth (Python needs numpy and pillow):
+Up and down move the focus, left and right change the f-number, and Space changes the shape of the aperture.
+
+`dof_eval` compares this crate, Bevy's own and the ground truth. Its scenes and settings are listed in
+`examples/dof_eval.rs`. Without `DOF_OUT` it opens a window, where Space switches between implementations. To compare
+images (Python needs numpy and pillow):
 
 ```
-DOF_OUT=truth DOF_IMPL=truth cargo run --release --example dof_eval --features timing
-DOF_OUT=new cargo run --release --example dof_eval --features timing
-DOF_OUT=old DOF_IMPL=old cargo run --release --example dof_eval --features timing
+cargo build --release --example dof_eval --features timing
+DOF_OUT=truth DOF_IMPL=truth target/release/examples/dof_eval
+DOF_OUT=new target/release/examples/dof_eval
+DOF_OUT=old DOF_IMPL=old target/release/examples/dof_eval
 python3 report/compare.py out/truth.hdr16 out/new.hdr16 out/old.hdr16 --png out/compare.png
 ```
 
-The `courtyard` and `courtyard_night` scenes, flight helmets in Sponza, need their models downloaded first:
+For the other rows of the table, add `DOF_TAA=1` to all three, or `DOF_SCENE=night` to all three and `DOF_LENS=2048` to
+the truth. The `courtyard` and `courtyard_night` scenes, flight helmets in Sponza, need their models downloaded first,
+with `python3 report/fetch_assets.py`, which says what their licenses are.
+
+To log the GPU time of each, by day and by night:
 
 ```
-python3 report/fetch_assets.py
-DOF_SCENE=courtyard_night cargo run --release --example dof_eval --features timing
-```
-
-To log the GPU time of each:
-
-```
-DOF_TIMING=1 DOF_SIZE=2560x1440 cargo run --release --example dof_eval --features timing
-DOF_TIMING=1 DOF_SIZE=2560x1440 DOF_IMPL=old cargo run --release --example dof_eval --features timing
+DOF_TIMING=1 DOF_TAA=1 DOF_SIZE=2560x1440 target/release/examples/dof_eval
+DOF_TIMING=1 DOF_TAA=1 DOF_SIZE=2560x1440 DOF_IMPL=old target/release/examples/dof_eval
+DOF_TIMING=1 DOF_TAA=1 DOF_SIZE=2560x1440 DOF_SCENE=night target/release/examples/dof_eval
+DOF_TIMING=1 DOF_TAA=1 DOF_SIZE=2560x1440 DOF_SCENE=night DOF_IMPL=old target/release/examples/dof_eval
 ```
 
 ## License
 
-MIT or Apache-2.0, like Bevy.
+MIT ([LICENSE-MIT](LICENSE-MIT)) or Apache-2.0 ([LICENSE-APACHE](LICENSE-APACHE)), at your option, like Bevy.
