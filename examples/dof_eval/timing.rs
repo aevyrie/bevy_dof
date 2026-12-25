@@ -43,8 +43,9 @@ const MARKER: &str = "
 }
 ";
 
-/// Frames in flight.
-const RING: usize = 8;
+/// Frames whose stamps aren't read yet. Without a window, the CPU can get dozens of frames ahead of the
+/// GPU, and a frame without a free slot isn't timed.
+const RING: usize = 128;
 const FREE: u8 = 0;
 /// Stamped this frame.
 const STAMPED: u8 = 1;
@@ -57,7 +58,6 @@ const MAPPED: u8 = 5;
 const FAILED: u8 = 6;
 
 struct Slot {
-    queries: wgpu::QuerySet,
     resolve: wgpu::Buffer,
     readback: wgpu::Buffer,
     state: Arc<AtomicU8>,
@@ -68,6 +68,8 @@ struct Timing {
     device: wgpu::Device,
     marker: wgpu::RenderPipeline,
     marker_target: wgpu::TextureView,
+    /// Two for each slot, in one set, as Metal has room for few sets.
+    queries: wgpu::QuerySet,
     slots: Vec<Slot>,
     period_ns: f32,
     state: Mutex<State>,
@@ -169,13 +171,13 @@ fn init(mut commands: Commands, device: Res<RenderDevice>, queue: Res<RenderQueu
     commands.insert_resource(Timing {
         marker,
         marker_target,
+        queries: device.create_query_set(&wgpu::QuerySetDescriptor {
+            label: Some("dof_timing"),
+            ty: wgpu::QueryType::Timestamp,
+            count: 2 * RING as u32,
+        }),
         slots: (0..RING)
             .map(|_| Slot {
-                queries: device.create_query_set(&wgpu::QuerySetDescriptor {
-                    label: Some("dof_timing"),
-                    ty: wgpu::QueryType::Timestamp,
-                    count: 2,
-                }),
                 resolve: buffer(wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC),
                 readback: buffer(wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST),
                 state: default(),
@@ -198,7 +200,8 @@ fn stamp<const INDEX: u32>(
     if frame.0 <= -WARM_UP {
         return;
     }
-    let slot = &timing.slots[timing.state.lock().unwrap().slot];
+    let index = timing.state.lock().unwrap().slot;
+    let slot = &timing.slots[index];
     let expected = if INDEX == 0 { FREE } else { STAMPED };
     if slot.state.load(Ordering::Acquire) != expected {
         return;
@@ -227,9 +230,9 @@ fn stamp<const INDEX: u32>(
         })],
         depth_stencil_attachment: None,
         timestamp_writes: Some(wgpu::RenderPassTimestampWrites {
-            query_set: &slot.queries,
+            query_set: &timing.queries,
             beginning_of_pass_write_index: None,
-            end_of_pass_write_index: Some(INDEX),
+            end_of_pass_write_index: Some(2 * index as u32 + INDEX),
         }),
         occlusion_query_set: None,
         multiview_mask: None,
@@ -250,12 +253,13 @@ fn read_back(timing: Res<Timing>, queue: Res<RenderQueue>) {
         let done = slot.state.clone();
         queue.on_submitted_work_done(move || done.store(DONE, Ordering::Release));
     }
-    for slot in &timing.slots {
+    for (index, slot) in timing.slots.iter().enumerate() {
         if slot.state.load(Ordering::Acquire) != DONE {
             continue;
         }
+        let first = 2 * index as u32;
         let mut encoder = timing.device.create_command_encoder(&default());
-        encoder.resolve_query_set(&slot.queries, 0..2, &slot.resolve, 0);
+        encoder.resolve_query_set(&timing.queries, first..first + 2, &slot.resolve, 0);
         encoder.copy_buffer_to_buffer(&slot.resolve, 0, &slot.readback, 0, 16);
         queue.submit([encoder.finish()]);
         slot.state.store(MAPPING, Ordering::Release);
