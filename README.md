@@ -51,7 +51,7 @@ height give the same amount of blur in both, up to the largest blur of each. Whe
 `reset` for that frame.
 
 The image is blurred at a quarter of its width and height. For finer detail in slight blurs, set `resolution` to
-`DepthOfFieldResolution::Half`, which takes about 1.6 times as long.
+`DepthOfFieldResolution::Half`, which takes about 1.8 times as long.
 
 It runs before temporal antialiasing, motion blur and bloom. Temporal antialiasing makes small bright things flicker as
 they move, and blurring them afterward would make whole discs flicker. With motion vectors and without MSAA, this
