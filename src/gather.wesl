@@ -50,6 +50,12 @@ fn is_nearer(radius: f32, largest: f32) -> f32 {
     return smoothstep(0.4, 0.8, radius / largest);
 }
 
+/// How many samples a blur of this radius takes. A small one has few pixels to sample.
+fn sample_count(radius: f32) -> u32 {
+    let r = radius / SCALE;
+    return min(settings.samples, u32(8.0 + 4.0 * r * r));
+}
+
 /// What is behind the foreground isn't in the image. This guesses it, as an average of the pixels
 /// around, except those as near as `nearness`, their blur radius. The closest count the most, by far.
 ///
@@ -58,10 +64,11 @@ fn is_nearer(radius: f32, largest: f32) -> f32 {
 fn continue_background(position: vec2<f32>, nearness: f32, turn: f32, jitter: f32) -> vec3<f32> {
     let own = image_at(position);
     var sum = vec4(own.rgb, 1.0) * 1e-9;
-    for (var i = 0u; i < settings.samples; i++) {
+    let samples = sample_count(nearness + 3.0);
+    for (var i = 0u; i < samples; i++) {
         let angle = f32(i) * GOLDEN_ANGLE + turn;
         // Evenly spread over distances, so denser near this pixel.
-        let distance = (f32(i) + jitter) / f32(settings.samples) * (nearness + 3.0);
+        let distance = (f32(i) + jitter) / f32(samples) * (nearness + 3.0);
         let offset = vec2(cos(angle), sin(angle)) * distance;
         let s = image_at(position + offset);
         // No finer than the blur of what is averaged.
@@ -84,9 +91,9 @@ struct AperturePoint {
     share: f32,
 }
 
-fn aperture_point(i: u32, turn: f32, jitter: f32) -> AperturePoint {
+fn aperture_point(i: u32, samples: u32, turn: f32, jitter: f32) -> AperturePoint {
     let angle = f32(i) * GOLDEN_ANGLE + turn;
-    let along = sqrt((f32(i) + jitter) / f32(settings.samples));
+    let along = sqrt((f32(i) + jitter) / f32(samples));
     let edge = aperture_edge(settings, angle);
     return AperturePoint(vec2(cos(angle), -sin(angle)) * along * edge, along, edge * edge);
 }
@@ -94,8 +101,9 @@ fn aperture_point(i: u32, turn: f32, jitter: f32) -> AperturePoint {
 /// Everything in focus or beyond, blurred by the pixel's own blur radius.
 fn gather_background(position: vec2<f32>, center: vec4<f32>, turn: f32, jitter: f32) -> vec3<f32> {
     var sum = vec4(center.rgb, 1.0) / max(center.a * center.a, 0.5);
-    for (var i = 0u; i < settings.samples; i++) {
-        let point = aperture_point(i, turn, jitter);
+    let samples = sample_count(center.a);
+    for (var i = 0u; i < samples; i++) {
+        let point = aperture_point(i, samples, turn, jitter);
         // The image of the aperture is upright beyond the focus, and upside down nearer than it.
         let s = image_at(position - point.offset * center.a);
         // Light from something beyond this pixel is cut off by this pixel's own surface, so it
@@ -118,13 +126,14 @@ fn gather_foreground(position: vec2<f32>, largest: f32, turn: f32, jitter: f32) 
     // To the outside of the half pixel that a disc's edge fades over.
     let reach = largest + 0.5;
     var out: Foreground;
-    for (var i = 0u; i < settings.samples; i++) {
-        let point = aperture_point(i, turn, jitter);
+    let samples = sample_count(reach);
+    for (var i = 0u; i < samples; i++) {
+        let point = aperture_point(i, samples, turn, jitter);
         let s = image_at(position + point.offset * reach);
         let radius = max(-s.a, 0.5);
         let reaches = disc_coverage(radius, point.along * reach) * in_foreground(s.a);
         // Its light is spread over its disc, and this point stands for a part of the kernel's.
-        let spread = reach * reach / (radius * radius * f32(settings.samples));
+        let spread = reach * reach / (radius * radius * f32(samples));
         let light = vec4(s.rgb, 1.0) * reaches * point.share * spread;
         let near = is_nearer(radius, largest);
         out.nearer += light * near;
