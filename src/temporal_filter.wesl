@@ -80,7 +80,7 @@ fn temporal_filter(@builtin(global_invocation_id) id: vec3<u32>) {
             brightness += bright / 9.0;
             low.a = min(low.a, bright);
             high.a = max(high.a, bright);
-            // Closer, and at a like distance, as what is beside a thing isn't what it looks like.
+            // Only at a like distance, as what is beside a thing isn't what it looks like.
             if abs(s.a - center.a) < max(abs(center.a) * 0.25, 1.0) {
                 low = vec4(min(low.rgb, s.rgb), low.a);
                 high = vec4(max(high.rgb, s.rgb), high.a);
