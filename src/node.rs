@@ -15,7 +15,7 @@ use bevy::{
 };
 
 use crate::{
-    pipeline::{CompositePipelineId, DepthOfFieldPipelines, DownsampleKind},
+    pipeline::{CompositePipelineIds, DepthOfFieldPipelines, DownsampleKind},
     resources::{DepthOfFieldHistory, DepthOfFieldLights, DepthOfFieldTextures, LayerTextures},
     uniform::DepthOfFieldUniform,
 };
@@ -52,7 +52,7 @@ pub fn depth_of_field(
         &DynamicUniformIndex<DepthOfFieldUniform>,
         &DepthOfFieldTextures,
         &DepthOfFieldLights,
-        &CompositePipelineId,
+        &CompositePipelineIds,
         Option<(&DepthOfFieldHistory, &ViewPrepassTextures)>,
     )>,
     pipelines: Res<DepthOfFieldPipelines>,
@@ -69,7 +69,7 @@ pub fn depth_of_field(
         uniform_index,
         textures,
         lights,
-        composite_id,
+        composite_ids,
         history,
     ) = view.into_inner();
     let multisampled = *msaa != Msaa::Off;
@@ -105,8 +105,8 @@ pub fn depth_of_field(
         pipeline_cache.get_render_pipeline(pipelines.quarter_gather),
         pipeline_cache.get_render_pipeline(pipelines.gather),
         pipeline_cache.get_render_pipeline(pipelines.smooth_layers),
-        pipeline_cache.get_render_pipeline(pipelines.draw_lights),
-        pipeline_cache.get_render_pipeline(composite_id.0),
+        pipeline_cache.get_render_pipeline(composite_ids.draw_lights),
+        pipeline_cache.get_render_pipeline(composite_ids.composite),
         depth.attachment.depth_stencil_views().depth_only_view(),
         uniforms.uniforms().binding(),
     )
@@ -217,10 +217,12 @@ pub fn depth_of_field(
     );
     let draw_lights_group = device.create_bind_group(
         "dof_draw_lights",
-        &layout(&pipelines.draw_lights_layout),
+        &layout(pipelines.draw_lights_layout(multisampled)),
         &BindGroupEntries::sequential((
             settings.clone(),
-            half_image,
+            depth,
+            &smoothed_layers.foreground.default_view,
+            &pipelines.linear_sampler,
             lights.lights.as_entire_binding(),
         )),
     );
@@ -308,11 +310,6 @@ pub fn depth_of_field(
         pass.set_render_pipeline(smooth_layers);
         pass.set_bind_group(0, &smooth_layers_group, &[]);
         pass.draw(0..3, 0..1);
-        // In the same pass, which spares tile-based GPUs from writing the layers and reading them
-        // back.
-        pass.set_render_pipeline(draw_lights);
-        pass.set_bind_group(0, &draw_lights_group, &settings_offset);
-        pass.draw_indirect(&lights.draw_arguments, 0);
     }
 
     {
@@ -328,6 +325,9 @@ pub fn depth_of_field(
         pass.set_render_pipeline(composite);
         pass.set_bind_group(0, &composite_group, &settings_offset);
         pass.draw(0..3, 0..1);
+        pass.set_render_pipeline(draw_lights);
+        pass.set_bind_group(0, &draw_lights_group, &settings_offset);
+        pass.draw_indirect(&lights.draw_arguments, 0);
     }
 
     time_span.end(ctx.command_encoder());

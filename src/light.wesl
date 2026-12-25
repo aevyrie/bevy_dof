@@ -6,4 +6,6 @@ struct Light {
     radius: f32,
     /// In pixels of the half size image.
     position: vec2<f32>,
+    /// How wide it is.
+    width: f32,
 }

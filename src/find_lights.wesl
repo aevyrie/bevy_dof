@@ -22,27 +22,28 @@ struct DrawArguments {
 
 /// Things with a blur radius under the first of these are left to the gather, which has many samples
 /// for so few pixels, and all of a light is taken from the second. In pixels of the full size image.
-const DRAWN_RADII: vec2<f32> = vec2(4.0, 6.0);
+const DRAWN_RADII: vec2<f32> = vec2(2.0, 4.0);
 /// How much brighter than what is around it a light is, from the first, where some of it is taken,
 /// to the second, where all is.
 const CONTRAST: vec2<f32> = vec2(1.0, 3.0);
 
-const REACH: i32 = 1;
-
-/// The middle of the light that this pixel has a part of. Drawn at the pixels' own centers instead, the
-/// parts of one light would be discs beside each other, and the faint ones would show past its edge.
-fn light_center(pixel: vec2<i32>, size: vec2<i32>, center: vec4<f32>, around: vec3<f32>) -> vec2<f32> {
-    var sum = vec3(0.0);
-    for (var y = -REACH; y <= REACH; y++) {
-        for (var x = -REACH; x <= REACH; x++) {
-            let at = clamp(pixel + vec2(x, y), vec2(0), size - 1);
-            let s = textureLoad(half_image, at, 0);
-            let alike = saturate(1.5 - abs(s.a - center.a) / abs(center.a));
-            let weight = luminance(max(s.rgb - around, vec3(0.0))) * alike;
-            sum += vec3(vec2<f32>(at) + 0.5, 1.0) * weight;
-        }
+/// The middle of the light that this pixel has a part of, and how wide it is. Drawn at the pixels' own
+/// centers instead, the parts of one light would be discs beside each other, and the faint ones would
+/// show past its edge.
+fn light_extent(pixel: vec2<i32>, size: vec2<i32>, center: vec4<f32>, around: vec3<f32>) -> vec3<f32> {
+    var sum = vec4(0.0);
+    for (var i = 0; i < 9; i++) {
+        let offset = vec2(i % 3, i / 3) - 1;
+        let s = textureLoad(half_image, clamp(pixel + offset, vec2(0), size - 1), 0);
+        let alike = saturate(1.5 - abs(s.a - center.a) / abs(center.a));
+        let weight = luminance(max(s.rgb - around, vec3(0.0))) * alike;
+        let at = vec2<f32>(offset);
+        sum += vec4(at, dot(at, at), 1.0) * weight;
     }
-    return sum.xy / sum.z;
+    sum /= sum.w;
+    // Something evenly bright across this width would be spread as much, on average of x and y.
+    let width = max(sqrt(6.0 * max(sum.z - dot(sum.xy, sum.xy), 0.0)), 0.5);
+    return vec3(vec2<f32>(pixel) + 0.5 + sum.xy, width);
 }
 
 @compute @workgroup_size(constants::TILE_SIZE, constants::TILE_SIZE, 1)
@@ -79,7 +80,8 @@ fn find_lights(@builtin(global_invocation_id) id: vec3<u32>) {
             if index < arrayLength(&lights) {
                 let light = excess * share;
                 kept -= light;
-                lights[index] = Light(light, center.a, light_center(pixel, size, center, around));
+                let extent = light_extent(pixel, size, center, around);
+                lights[index] = Light(light, center.a, extent.xy, extent.z);
             } else {
                 // No room: leave it to the gather.
                 atomicSub(&draw_arguments.instance_count, 1u);

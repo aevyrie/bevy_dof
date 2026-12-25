@@ -11,7 +11,7 @@ use core::f32::consts::PI;
 
 use crate::{
     DepthOfField, DepthOfFieldResolution,
-    pipeline::CompositePipelineId,
+    pipeline::CompositePipelineIds,
     resources::{DepthOfFieldHistory, DepthOfFieldLights, DepthOfFieldTextures, TILE_SIZE},
 };
 
@@ -154,7 +154,7 @@ impl DepthOfFieldUniform {
 impl SyncComponent<RenderApp> for DepthOfField {
     type Target = (
         DepthOfFieldUniform,
-        CompositePipelineId,
+        CompositePipelineIds,
         DepthOfFieldTextures,
         DepthOfFieldHistory,
         DepthOfFieldLights,

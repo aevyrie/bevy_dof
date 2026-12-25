@@ -13,7 +13,7 @@ use bevy::{
     },
 };
 
-use crate::{pipeline::CompositePipelineId, uniform::DepthOfFieldUniform};
+use crate::{pipeline::CompositePipelineIds, uniform::DepthOfFieldUniform};
 
 /// Pixels of the half size image along each side of a tile.
 pub(crate) const TILE_SIZE: u32 = 8;
@@ -191,7 +191,7 @@ pub(crate) fn prepare_history(
     mut views: Query<(
         Entity,
         &DepthOfFieldUniform,
-        &CompositePipelineId,
+        &CompositePipelineIds,
         &Msaa,
         Has<MotionVectorPrepass>,
         Option<&mut DepthOfFieldHistory>,
@@ -199,7 +199,9 @@ pub(crate) fn prepare_history(
 ) {
     for (view, uniform, composite, msaa, has_motion_vectors, history) in &mut views {
         // While the pipeline isn't ready nothing is drawn, and the history would fall behind.
-        let is_ready = pipeline_cache.get_render_pipeline(composite.0).is_some();
+        let is_ready = [composite.composite, composite.draw_lights]
+            .iter()
+            .all(|&id| pipeline_cache.get_render_pipeline(id).is_some());
         if !has_motion_vectors || *msaa != Msaa::Off || !is_ready {
             if history.is_some() {
                 commands.entity(view).remove::<DepthOfFieldHistory>();
