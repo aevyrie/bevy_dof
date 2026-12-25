@@ -167,6 +167,32 @@ fn prepare(
     }
 }
 
+/// Samples the history with a Catmull-Rom filter, as a linear one would blur it a bit more every
+/// frame. This leaves out the corners, which hardly count, after Jimenez, "Filmic SMAA" (SIGGRAPH
+/// 2016).
+@if(COMPUTE)
+fn sample_history(uv: vec2<f32>) -> vec4<f32> {
+    let size = vec2<f32>(textureDimensions(history));
+    let position = uv * size;
+    let center = floor(position - 0.5) + 0.5;
+    let f = position - center;
+    let w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    let w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    let w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    let w3 = f * f * (-0.5 + 0.5 * f);
+    // The middle two are one linear sample between them.
+    let w12 = w1 + w2;
+    let before = (center - 1.0) / size;
+    let middle = (center + w2 / w12) / size;
+    let after = (center + 2.0) / size;
+    let sum = textureSampleLevel(history, linear_sampler, middle, 0.0) * w12.x * w12.y
+        + textureSampleLevel(history, linear_sampler, vec2(before.x, middle.y), 0.0) * w0.x * w12.y
+        + textureSampleLevel(history, linear_sampler, vec2(after.x, middle.y), 0.0) * w3.x * w12.y
+        + textureSampleLevel(history, linear_sampler, vec2(middle.x, before.y), 0.0) * w12.x * w0.y
+        + textureSampleLevel(history, linear_sampler, vec2(middle.x, after.y), 0.0) * w12.x * w3.y;
+    return sum / (w12.x * w12.y + (w0.x + w3.x) * w12.y + w12.x * (w0.y + w3.y));
+}
+
 @if(COMPUTE)
 @compute @workgroup_size(8, 8, 1)
 fn steady(@builtin(global_invocation_id) id: vec3<u32>) {
@@ -216,7 +242,7 @@ fn steady(@builtin(global_invocation_id) id: vec3<u32>) {
     }
 
     // What isn't like anything here now has changed or was covered.
-    let before = clamp(textureSampleLevel(history, linear_sampler, uv, 0.0), low, high);
+    let before = clamp(sample_history(uv), low, high);
     let average = mix(vec4(center.rgb, now), before, 0.9);
     textureStore(history_out, texel, average);
 

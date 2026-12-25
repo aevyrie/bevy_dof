@@ -47,7 +47,7 @@ the tenth of the image's 16x16 blocks with the most error.
 | Scene | This crate | Worst tenth | Bevy (bokeh) | Worst tenth |
 |---|---|---|---|---|
 | `portrait` | 3.9 | 10.1 | 7.8 | 22.3 |
-| `portrait`, with TAA | 5.7 | 13.0 | 8.5 | 22.1 |
+| `portrait`, with TAA | 5.5 | 12.9 | 8.5 | 22.1 |
 | `night` | 7.1 | 22.3 | 12.2 | 38.1 |
 
 These were rendered with a software Vulkan driver (llvmpipe), whose timings say nothing about a GPU's.
@@ -59,7 +59,7 @@ These were rendered with a software Vulkan driver (llvmpipe), whose timings say 
 - What a blurred thing in the foreground hides is guessed from what is around it. So that no line shows at its edge, the
   background just outside the edge fades to the guess too, and loses some detail there.
 - Without motion vectors, or with MSAA, glints smaller than a pixel flicker, each as a whole disc. With them, small
-  lights get dimmer while they move: by about a quarter in one test.
+  lights get dimmer while they move: by about a tenth in one test.
 - Transparent things blur like what is behind them.
 - Custom projections get no blur, and WebGL2 isn't supported.
 - `bevy_lens_flare` recognizes only Bevy's own depth of field, so with this one, and no temporal antialiasing or motion
