@@ -3,7 +3,7 @@
 //! A glint that is there in one frame and gone in the next would otherwise be a whole disc that
 //! flickers. Lights that last are kept sharp.
 
-import package::utils::{DepthOfField, finite, luminance};
+import package::utils::{DepthOfField, TILE_SIZE, finite, luminance};
 
 @group(0) @binding(0) var<uniform> settings: DepthOfField;
 /// How far each pixel moved since the last frame, as a fraction of the viewport, packed.
@@ -59,23 +59,43 @@ fn sample_history(uv: vec2<f32>) -> vec4<f32> {
     return sum / (w12.x * w12.y + (w0.x + w3.x) * w12.y + w12.x * (w0.y + w3.y));
 }
 
+/// How far around each pixel its neighborhood reaches.
+const REACH: i32 = 2;
+const WIDTH: i32 = TILE_SIZE + 2 * REACH;
+/// The workgroup's pixels and those around them, read once for all of their neighborhoods.
+var<workgroup> nearby: array<array<vec4<f32>, WIDTH>, WIDTH>;
+
 @compute @workgroup_size(constants::TILE_SIZE, constants::TILE_SIZE, 1)
-fn temporal_filter(@builtin(global_invocation_id) id: vec3<u32>) {
+fn temporal_filter(
+    @builtin(global_invocation_id) id: vec3<u32>,
+    @builtin(local_invocation_id) local_id: vec3<u32>,
+    @builtin(workgroup_id) workgroup_id: vec3<u32>,
+) {
+    // Each invocation reads every `TILE_SIZE`th pixel to each side, from its own on.
+    let first = vec2<i32>(workgroup_id.xy) * TILE_SIZE - REACH;
+    let last = vec2<i32>(textureDimensions(half_image)) - 1;
+    for (var y = i32(local_id.y); y < WIDTH; y += TILE_SIZE) {
+        for (var x = i32(local_id.x); x < WIDTH; x += TILE_SIZE) {
+            nearby[y][x] = textureLoad(half_image, clamp(first + vec2(x, y), vec2(0), last), 0);
+        }
+    }
+    workgroupBarrier();
+
     let size = vec2<i32>(textureDimensions(half_image));
     let texel = vec2<i32>(id.xy);
     if any(texel >= size) {
         return;
     }
-    let center = textureLoad(half_image, texel, 0);
+    let local = vec2<i32>(local_id.xy) + REACH;
+    let center = nearby[local.y][local.x];
 
     // The colors around, with their brightness in alpha.
     var low = vec4(center.rgb, luminance(center.rgb));
     var high = low;
     var brightness = 0.0;
-    for (var y = -2; y <= 2; y++) {
-        for (var x = -2; x <= 2; x++) {
-            let at = clamp(texel + vec2(x, y), vec2(0), size - 1);
-            let s = textureLoad(half_image, at, 0);
+    for (var y = -REACH; y <= REACH; y++) {
+        for (var x = -REACH; x <= REACH; x++) {
+            let s = nearby[local.y + y][local.x + x];
             let bright = luminance(s.rgb);
             brightness += bright / 25.0;
             low.a = min(low.a, bright);
