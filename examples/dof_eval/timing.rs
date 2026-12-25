@@ -48,9 +48,13 @@ const RING: usize = 8;
 const FREE: u8 = 0;
 /// Stamped this frame.
 const STAMPED: u8 = 1;
-const MAPPING: u8 = 2;
-const MAPPED: u8 = 3;
-const FAILED: u8 = 4;
+/// Submitted, but the GPU may not have written the stamps yet.
+const SUBMITTED: u8 = 2;
+/// The GPU is done with the frame, so its stamps can be resolved.
+const DONE: u8 = 3;
+const MAPPING: u8 = 4;
+const MAPPED: u8 = 5;
+const FAILED: u8 = 6;
 
 struct Slot {
     queries: wgpu::QuerySet,
@@ -235,13 +239,21 @@ fn stamp<const INDEX: u32>(
     pass.draw(0..3, 0..1);
 }
 
-/// Reads the slots that are done, and resolves this frame's. That is submitted on its own, after
-/// the frame, as resolving in the frame's own command buffers can read a stamp before it is
-/// written.
+/// Reads the slots that are mapped, and resolves those of frames the GPU is done with. Resolving any
+/// earlier, even in a later submission, can read a stamp before it is written: on Metal, that gave
+/// the slot's previous one.
 fn read_back(timing: Res<Timing>, queue: Res<RenderQueue>) {
     let mut state = timing.state.lock().unwrap();
     let slot = &timing.slots[state.slot];
     if slot.state.load(Ordering::Acquire) == STAMPED {
+        slot.state.store(SUBMITTED, Ordering::Release);
+        let done = slot.state.clone();
+        queue.on_submitted_work_done(move || done.store(DONE, Ordering::Release));
+    }
+    for slot in &timing.slots {
+        if slot.state.load(Ordering::Acquire) != DONE {
+            continue;
+        }
         let mut encoder = timing.device.create_command_encoder(&default());
         encoder.resolve_query_set(&slot.queries, 0..2, &slot.resolve, 0);
         encoder.copy_buffer_to_buffer(&slot.resolve, 0, &slot.readback, 0, 16);
