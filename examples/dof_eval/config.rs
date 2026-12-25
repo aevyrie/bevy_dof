@@ -59,7 +59,7 @@ impl Config {
             msaa: flag("DOF_MSAA"),
             timing,
             lens: DepthOfField {
-                focal_distance: setting("DOF_FOCUS", if scene.in_courtyard() { 2.6 } else { 4.0 }),
+                focal_distance: setting("DOF_FOCUS", if scene.in_courtyard() { 2.48 } else { 4.0 }),
                 aperture_f_stops: setting("DOF_FSTOP", 1.4),
                 sensor_height: SENSOR_HEIGHT,
                 blades: setting("DOF_BLADES", 0),
@@ -141,6 +141,11 @@ pub enum Scene {
 impl Scene {
     pub fn in_courtyard(self) -> bool {
         matches!(self, Self::Courtyard | Self::CourtyardNight)
+    }
+
+    /// The distance to the middle of what is in focus, from where the camera starts.
+    pub fn subject_distance(self) -> f32 {
+        if self.in_courtyard() { 2.6 } else { 4.0 }
     }
 
     pub fn at_night(self) -> bool {

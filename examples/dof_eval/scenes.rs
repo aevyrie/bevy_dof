@@ -288,13 +288,21 @@ pub fn courtyard(
     ));
 }
 
-/// Gives Sponza's floor a polish, which reflects.
-pub fn polish_floor(
+/// Gives Sponza's floor a polish, which reflects, and dulls the helmets.
+pub fn adjust_materials(
     mut added: Query<(&Mesh3d, &mut MeshMaterial3d<StandardMaterial>), Added<Mesh3d>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
     for (mesh, mut material) in &mut added {
-        let label = Handle::path(&mesh.0).and_then(|path| path.label());
+        let Some(path) = Handle::path(&mesh.0) else {
+            continue;
+        };
+        if path.path().ends_with("FlightHelmet.gltf") {
+            // This multiplies its texture. As polished as that is, its edges glint for a frame at a time.
+            materials.get_mut(&material.0).unwrap().perceptual_roughness = 2.0;
+            continue;
+        }
+        let label = path.label();
         if !matches!(label, Some("Mesh0/Primitive45" | "Mesh0/Primitive46")) {
             continue;
         }

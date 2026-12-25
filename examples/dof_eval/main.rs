@@ -18,7 +18,7 @@
 //! - `DOF_SIZE=WxH`: the offscreen size, 1280x720 by default.
 //! - `DOF_FRAMES=n`: saves n frames in a row, as `<name>-0`, `<name>-1` and so on.
 //! - `DOF_ORBIT=1`: over those frames, the camera swings to both sides around what is in focus.
-//!   `DOF_DOLLY=1`: it moves toward it, and the focus follows (with this crate's depth of field).
+//!   `DOF_DOLLY=1`: it moves toward it, and the focus follows.
 //! - `DOF_TAA=1`: temporal antialiasing. The ground truth is antialiased by the average instead.
 //!   `DOF_MSAA=1`: 4x MSAA, but not in the courtyard.
 //! - `DOF_FSTOP`, `DOF_FOCUS`, `DOF_BLADES`, `DOF_ROTATION` (in degrees), `DOF_SAMPLES`,
@@ -56,7 +56,7 @@ use bevy::{
 };
 use bevy_dof::{DepthOfField, DepthOfFieldPlugin};
 use config::{CONFIG, Impl, Scene};
-use scenes::{courtyard, polish_floor, portrait};
+use scenes::{adjust_materials, courtyard, portrait};
 use std::{
     f32::consts::PI,
     sync::{
@@ -108,7 +108,7 @@ fn main() {
         .add_systems(Update, stop_if_not_found);
     if CONFIG.scene.in_courtyard() {
         app.insert_resource(DefaultOpaqueRendererMethod::deferred())
-            .add_systems(Update, polish_floor);
+            .add_systems(Update, adjust_materials);
     }
     if CONFIG.offscreen() {
         let ready = PipelinesReady::default();
@@ -352,24 +352,36 @@ impl CameraProjection for OffCenter {
 
 /// Moves the camera over the frames that are saved: around what is in focus, or toward it.
 fn move_camera(
-    camera: Single<(&mut Transform, Option<&mut DepthOfField>), With<Camera3d>>,
+    camera: Single<
+        (
+            &mut Transform,
+            Option<&mut DepthOfField>,
+            Option<&mut builtin::DepthOfField>,
+        ),
+        With<Camera3d>,
+    >,
     frame: Res<Frame>,
 ) {
     let done = frame.0 as f32 / CONFIG.frames as f32;
     let mut from = view_from();
-    let focus = CONFIG.lens.focal_distance;
-    let subject = from.translation + from.forward() * focus;
-    let (mut transform, depth_of_field) = camera.into_inner();
+    // To the middle of the subject, which is not quite what is in focus.
+    let start = CONFIG.scene.subject_distance();
+    let subject = from.translation + from.forward() * start;
+    let (mut transform, depth_of_field, built_in) = camera.into_inner();
     if CONFIG.orbit {
         let angle = 8.0_f32.to_radians() * ops::sin(2.0 * PI * done);
         from.rotate_around(subject, Quat::from_rotation_y(angle));
         *transform = from;
     } else if CONFIG.dolly {
-        let distance = focus * 1.5_f32.lerp(0.7, EaseFunction::SmoothStep.sample_clamped(done));
+        let distance = start * 1.5_f32.lerp(0.7, EaseFunction::SmoothStep.sample_clamped(done));
         from.translation = subject - from.forward() * distance;
         *transform = from;
+        let focus = CONFIG.lens.focal_distance + distance - start;
         if let Some(mut depth_of_field) = depth_of_field {
-            depth_of_field.focal_distance = distance;
+            depth_of_field.focal_distance = focus;
+        }
+        if let Some(mut built_in) = built_in {
+            built_in.focal_distance = focus;
         }
     }
 }
