@@ -178,6 +178,7 @@ pub fn depth_of_field(
             image_without_lights,
             lights.lights.as_entire_binding(),
             lights.draw_arguments.as_entire_binding(),
+            settings.clone(),
         )),
     );
     let quarter_image = &textures.quarter_image.default_view;
@@ -264,7 +265,7 @@ pub fn depth_of_field(
             pass.dispatch_workgroups(tile_count.x, tile_count.y, 1);
         }
         pass.set_pipeline(find_lights);
-        pass.set_bind_group(0, &find_lights_group, &[]);
+        pass.set_bind_group(0, &find_lights_group, &settings_offset);
         pass.dispatch_workgroups(tile_count.x, tile_count.y, 1);
         // Its workgroups are as large as a tile, of an image half as large.
         let quarter_count = tile_count.map(|n| n.div_ceil(2));

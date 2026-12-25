@@ -249,6 +249,7 @@ pub(crate) fn init_pipelines(
                 storage_buffer_sized(false, None),
                 // Draw arguments
                 storage_buffer_sized(false, None),
+                settings(),
             ),
         ),
     );

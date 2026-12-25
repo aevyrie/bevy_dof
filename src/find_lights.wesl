@@ -2,7 +2,7 @@
 //! The gather's few samples would hit them in some pixels and miss them in others.
 
 import bevy_render::maths::PI;
-import package::utils::luminance;
+import package::utils::{DepthOfField, luminance};
 import package::light::Light;
 
 /// The arguments of the draw of the lights.
@@ -18,13 +18,32 @@ struct DrawArguments {
 @group(0) @binding(1) var image_without_lights: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(2) var<storage, read_write> lights: array<Light>;
 @group(0) @binding(3) var<storage, read_write> draw_arguments: DrawArguments;
+@group(0) @binding(4) var<uniform> settings: DepthOfField;
 
 /// Things with a blur radius under the first of these are left to the gather, which has many samples
-/// for so few pixels, and all of a light is taken from the second.
-const DRAWN_RADII: vec2<f32> = vec2(2.0, 3.0);
+/// for so few pixels, and all of a light is taken from the second. In pixels of the full size image.
+const DRAWN_RADII: vec2<f32> = vec2(4.0, 6.0);
 /// How much brighter than what is around it a light is, from the first, where some of it is taken,
 /// to the second, where all is.
 const CONTRAST: vec2<f32> = vec2(1.0, 3.0);
+
+const REACH: i32 = 1;
+
+/// The middle of the light that this pixel has a part of. Drawn at the pixels' own centers instead, the
+/// parts of one light would be discs beside each other, and the faint ones would show past its edge.
+fn light_center(pixel: vec2<i32>, size: vec2<i32>, center: vec4<f32>, around: vec3<f32>) -> vec2<f32> {
+    var sum = vec3(0.0);
+    for (var y = -REACH; y <= REACH; y++) {
+        for (var x = -REACH; x <= REACH; x++) {
+            let at = clamp(pixel + vec2(x, y), vec2(0), size - 1);
+            let s = textureLoad(half_image, at, 0);
+            let alike = saturate(1.5 - abs(s.a - center.a) / abs(center.a));
+            let weight = luminance(max(s.rgb - around, vec3(0.0))) * alike;
+            sum += vec3(vec2<f32>(at) + 0.5, 1.0) * weight;
+        }
+    }
+    return sum.xy / sum.z;
+}
 
 @compute @workgroup_size(constants::TILE_SIZE, constants::TILE_SIZE, 1)
 fn find_lights(@builtin(global_invocation_id) id: vec3<u32>) {
@@ -35,7 +54,7 @@ fn find_lights(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let center = textureLoad(half_image, pixel, 0);
     var kept = center.rgb;
-    let large_enough = smoothstep(DRAWN_RADII.x, DRAWN_RADII.y, abs(center.a));
+    let large_enough = smoothstep(DRAWN_RADII.x, DRAWN_RADII.y, abs(center.a) * f32(settings.scale));
     if large_enough > 0.0 {
         // What is around it, half a blur radius away. With 32 samples the gather's are about a
         // third of a radius apart, so anything small enough to give noise is well inside. This
@@ -60,7 +79,7 @@ fn find_lights(@builtin(global_invocation_id) id: vec3<u32>) {
             if index < arrayLength(&lights) {
                 let light = excess * share;
                 kept -= light;
-                lights[index] = Light(light, center.a, vec2<f32>(pixel) + 0.5);
+                lights[index] = Light(light, center.a, light_center(pixel, size, center, around));
             } else {
                 // No room: leave it to the gather.
                 atomicSub(&draw_arguments.instance_count, 1u);

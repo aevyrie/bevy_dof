@@ -37,18 +37,27 @@ fn downsample(
     for (var i = 0; i < 4; i++) {
         let corner = vec2(i & 1, i >> 1);
         var pixel = full_size_pixel(settings, texel * 2 + corner);
+        var d: f32;
         if settings.scale == 4u {
-            // Each of the four is a block of two by two pixels, with the depth of one, not in line
-            // with the others'.
+            // Each of the four is a block of two by two pixels, at the depth of the nearest of them.
             let block = texel * 4 + corner * 2;
-            pixel = full_size_pixel(settings, block + vec2(corner.y, 1 - corner.x));
-            let middle = vec2<f32>(min(block + 1, vec2<i32>(settings.viewport.zw) - 1) + vec2<i32>(settings.viewport.xy));
+            d = -1.0;
+            for (var j = 0; j < 4; j++) {
+                let at = full_size_pixel(settings, block + vec2(j & 1, j >> 1));
+                let other = textureLoad(depth, at, 0);
+                if other > d {
+                    d = other;
+                    pixel = at;
+                }
+            }
+            let last = vec2<i32>(settings.viewport.zw) - 1;
+            let middle = vec2<f32>(vec2<i32>(settings.viewport.xy) + min(block + 1, last));
             let uv = middle / vec2<f32>(textureDimensions(source));
             colors[i] = finite(textureSampleLevel(source, linear_sampler, uv, 0.0).rgb);
         } else {
             colors[i] = finite(textureLoad(source, pixel, 0).rgb);
+            d = textureLoad(depth, pixel, 0);
         }
-        let d = textureLoad(depth, pixel, 0);
         blurs[i] = blur_radius(settings, d);
         if d > nearest_depth {
             nearest_depth = d;
