@@ -53,6 +53,12 @@ fn slight_blur(pixel: vec2<i32>, radius: f32) -> vec3<f32> {
 /// The background at a position in the small image, interpolated without the texels that aren't
 /// blurred: those are of something in focus.
 fn blurred_background(position: vec2<f32>) -> vec3<f32> {
+    // Where all four are, which is most often, the sampler can do it.
+    let uv = position / vec2<f32>(textureDimensions(background));
+    let blurs = textureGather(3, background, linear_sampler, uv);
+    if all(blurs >= vec4(layers_start(settings))) {
+        return textureSampleLevel(background, linear_sampler, uv, 0.0).rgb;
+    }
     let last = vec2<i32>(textureDimensions(background)) - 1;
     let corner = position - 0.5;
     let f = fract(corner);
