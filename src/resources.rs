@@ -22,6 +22,10 @@ pub(crate) const FORMAT: TextureFormat = TextureFormat::Rgba16Float;
 /// The format of how much of the background is guessed.
 pub(crate) const GUESSED_FORMAT: TextureFormat = TextureFormat::R8Unorm;
 
+/// The format of the half size motion vectors: two half floats packed into one number, as not every
+/// GPU can write a texture of two half floats from a compute shader.
+pub(crate) const MOTION_FORMAT: TextureFormat = TextureFormat::R32Uint;
+
 /// The bytes of a `Light` in `light.wesl`.
 const LIGHT_SIZE: u64 = 32;
 /// There is room for lights in one of this many pixels of the half size image. When there are more,
@@ -56,6 +60,7 @@ pub struct DepthOfFieldHistory {
     textures: [TextureView; 2],
     /// What the passes after `temporal_filter.wesl` use instead of the half size image.
     pub(crate) filtered_image: TextureView,
+    pub(crate) half_motion: TextureView,
     size: UVec2,
     /// Which of the textures is of this frame.
     current: usize,
@@ -190,19 +195,20 @@ pub(crate) fn prepare_history(
             continue;
         }
         // New textures are all 0, which `temporal_filter.wesl` takes for no history.
-        let texture = |label| {
+        let texture = |label, format| {
             device
                 .create_texture(&texture_descriptor(
                     label,
                     size,
-                    FORMAT,
+                    format,
                     TextureUsages::STORAGE_BINDING,
                 ))
                 .create_view(&default())
         };
         commands.entity(view).insert(DepthOfFieldHistory {
-            textures: ["dof_history_a", "dof_history_b"].map(texture),
-            filtered_image: texture("dof_filtered_image"),
+            textures: ["dof_history_a", "dof_history_b"].map(|label| texture(label, FORMAT)),
+            filtered_image: texture("dof_filtered_image", FORMAT),
+            half_motion: texture("dof_half_motion", MOTION_FORMAT),
             size,
             current: 0,
         });

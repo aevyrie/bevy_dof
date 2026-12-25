@@ -15,7 +15,7 @@ use bevy::{
 };
 
 use crate::{
-    pipeline::{CompositePipelineId, DepthOfFieldPipelines},
+    pipeline::{CompositePipelineId, DepthOfFieldPipelines, DownsampleKind},
     resources::{DepthOfFieldHistory, DepthOfFieldLights, DepthOfFieldTextures, LayerTextures},
     uniform::DepthOfFieldUniform,
 };
@@ -73,7 +73,16 @@ pub fn depth_of_field(
         history,
     ) = view.into_inner();
     let multisampled = *msaa != Msaa::Off;
-    let (downsample_layout, downsample_id) = pipelines.downsample(multisampled);
+    let temporal =
+        history.and_then(|(history, prepass)| Some((history, prepass.motion_vectors_view()?)));
+    let downsample_kind = if multisampled {
+        DownsampleKind::Multisampled
+    } else if temporal.is_some() {
+        DownsampleKind::WithMotion
+    } else {
+        DownsampleKind::Plain
+    };
+    let (downsample_layout, downsample_id) = pipelines.downsample(downsample_kind);
     let (
         Some(downsample),
         Some(dilate),
@@ -112,30 +121,37 @@ pub fn depth_of_field(
     let layers = &textures.layers;
     let smoothed_layers = &textures.smoothed_layers;
 
+    let downsample_entries = BindGroupEntries::sequential((
+        settings.clone(),
+        post_process.source,
+        depth,
+        half_image,
+        tiles,
+    ));
+    let mut downsample_entries = downsample_entries.to_vec();
+    if let Some((history, motion_vectors)) = temporal {
+        downsample_entries.extend_from_slice(&BindGroupEntries::with_indices((
+            (5, motion_vectors),
+            (6, &history.half_motion),
+        )));
+    }
     let downsample_group = device.create_bind_group(
         "dof_downsample",
         &layout(downsample_layout),
-        &BindGroupEntries::sequential((
-            settings.clone(),
-            post_process.source,
-            depth,
-            half_image,
-            tiles,
-        )),
+        &downsample_entries,
     );
     let dilate_group = device.create_bind_group(
         "dof_dilate",
         &layout(&pipelines.dilate_layout),
         &BindGroupEntries::sequential((settings.clone(), tiles, dilated_tiles)),
     );
-    let filtered = history.and_then(|(history, prepass)| {
+    let filtered = temporal.map(|(history, _)| {
         let group = device.create_bind_group(
             "dof_temporal_filter",
             &layout(&pipelines.temporal_filter_layout),
             &BindGroupEntries::sequential((
                 settings.clone(),
-                depth,
-                prepass.motion_vectors_view()?,
+                &history.half_motion,
                 half_image,
                 history.last(),
                 &pipelines.linear_sampler,
@@ -143,7 +159,7 @@ pub fn depth_of_field(
                 history.current(),
             )),
         );
-        Some((group, &history.filtered_image))
+        (group, &history.filtered_image)
     });
     let filtered_image = filtered.as_ref().map_or(half_image, |(_, image)| *image);
     let find_lights_group = device.create_bind_group(
