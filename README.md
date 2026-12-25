@@ -33,7 +33,9 @@ same focal distance, f-number and sensor height give the same amount of blur in 
 
 Bevy is pinned to `main` at `277894e17`, the same commit as `bevy_lens_flare`; your app must use the same Bevy.
 
-It runs at the end of `EarlyPostProcess`: after temporal antialiasing, and before motion blur and bloom.
+It runs before temporal antialiasing, motion blur and bloom. After temporal antialiasing, which makes small bright
+things flicker as they move, the whole disc that each blurs into would flicker. With motion vectors, which temporal
+antialiasing requires, it averages what it blurs over the last frames itself.
 
 ## Results
 
@@ -44,7 +46,7 @@ the tenth of the image's 16x16 blocks with the most error.
 | Scene | This crate | Worst tenth | Bevy (bokeh) | Worst tenth |
 |---|---|---|---|---|
 | `portrait` | 3.9 | 10.1 | 7.8 | 22.3 |
-| `portrait`, with TAA | 5.6 | 14.0 | 8.5 | 22.1 |
+| `portrait`, with TAA | 5.2 | 12.8 | 8.5 | 22.1 |
 | `night` | 7.1 | 22.3 | 12.2 | 38.1 |
 
 These were rendered with a software Vulkan driver (llvmpipe), whose timings say nothing about a GPU's.
@@ -55,8 +57,8 @@ These were rendered with a software Vulkan driver (llvmpipe), whose timings say 
   rest are sampled like everything else, which is grainy. What many of them cost on a GPU hasn't been measured.
 - What a blurred thing in the foreground hides is guessed from what is around it. So that no line shows at its edge, the
   background just outside the edge fades to the guess too, and loses some detail there.
-- With temporal antialiasing, a pixel or two of the background around things in focus stays sharp. The depth buffer moves
-  with the camera's jitter while the antialiased image doesn't, and without this, edges flicker.
+- Without motion vectors, or with MSAA, glints smaller than a pixel flicker, each as a whole disc. With them, small
+  lights get dimmer while they move: by about a quarter in one test.
 - Transparent things blur like what is behind them.
 - Custom projections get no blur, and WebGL2 isn't supported.
 - `bevy_lens_flare` recognizes only Bevy's own depth of field, so with this one, and no temporal antialiasing or motion

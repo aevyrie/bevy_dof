@@ -5,14 +5,16 @@
 //! 1. `prepare` shrinks the image to half size with each pixel's blur radius, and finds the largest
 //!    radii in each tile.
 //! 2. `dilate` finds the largest radii that reach each tile from the tiles around it.
-//! 3. `find_lights` takes small bright things out of the image: the gather's few samples would hit
+//! 3. `steady` averages the image over the last frames, if there are motion vectors. A glint that
+//!    is there in one frame and gone in the next would otherwise be a whole disc that flickers.
+//! 4. `find_lights` takes small bright things out of the image: the gather's few samples would hit
 //!    them in some pixels and miss them in others.
-//! 4. `gather` makes two layers. The background is everything in focus or beyond, continued behind
+//! 5. `gather` makes two layers. The background is everything in focus or beyond, continued behind
 //!    blurred things in the foreground. The foreground is everything nearer than the focus, with
 //!    how much of each pixel it covers.
-//! 5. `smooth_layers` averages out the gather's noise.
-//! 6. `draw_light` adds the small bright things to the layers, each as an image of the aperture.
-//! 7. `composite` puts the foreground over the background at full size. What is in focus is left
+//! 6. `smooth_layers` averages out the gather's noise.
+//! 7. `draw_light` adds the small bright things to the layers, each as an image of the aperture.
+//! 8. `composite` puts the foreground over the background at full size. What is in focus is left
 //!    alone, and what is almost in focus is blurred here, at full resolution.
 //!
 //! A blur radius is in pixels of the half size image, and signed: negative nearer than the focus,
@@ -38,8 +40,6 @@ struct DepthOfField {
     roundness: f32,
     /// In radians.
     rotation: f32,
-    /// Whether the camera moves by part of a pixel each frame, for temporal antialiasing.
-    jittered: u32,
 }
 
 /// Pixels of the half size image along each side of a tile. Must match `TILE_SIZE` in `lib.rs`.
@@ -113,6 +113,13 @@ struct Light {
 @if(!COMPUTE)
 @group(0) @binding(13) var<storage, read> lights: array<Light>;
 
+/// What `steady` made in the last frame.
+@if(COMPUTE)
+@group(0) @binding(14) var history: texture_2d<f32>;
+/// How far each pixel moved since the last frame, as a fraction of the view.
+@if(COMPUTE)
+@group(0) @binding(15) var motion: texture_2d<f32>;
+
 @if(COMPUTE)
 var<workgroup> radii: array<f32, 64>;
 
@@ -141,21 +148,11 @@ fn prepare(
     for (var i = 0; i < 4; i++) {
         sum += vec4(colors[i], 1.0) * saturate(1.5 - abs(blurs[i] - nearest) / max(abs(nearest), 1.0));
     }
-    // With temporal antialiasing the image holds still, but the depth moves by up to half a pixel
-    // each frame. So that a texel at the edge of something in focus doesn't come and go from the
-    // background, it takes the pixels around it into account too.
-    var radius = nearest;
-    if settings.jittered != 0u && radius > 0.0 {
-        for (var i = 0; i < 4; i++) {
-            let side = select(vec2(0, i * 3 - 7), vec2(i * 3 - 1, 0), i < 2);
-            radius = min(radius, abs(blur_radius(texel * 2 + side)));
-        }
-    }
     if all(texel < vec2<i32>(textureDimensions(half_image_out))) {
-        textureStore(half_image_out, texel, vec4(sum.rgb / sum.a, radius));
+        textureStore(half_image_out, texel, vec4(sum.rgb / sum.a, nearest));
     }
 
-    radii[index] = radius;
+    radii[index] = nearest;
     workgroupBarrier();
     if index == 0u {
         var largest = vec2(0.0);
@@ -164,6 +161,51 @@ fn prepare(
         }
         textureStore(tiles_out, vec2<i32>(tile.xy), vec4(largest, 0.0, 0.0));
     }
+}
+
+@if(COMPUTE)
+@compute @workgroup_size(8, 8, 1)
+fn steady(@builtin(global_invocation_id) id: vec3<u32>) {
+    let size = vec2<i32>(textureDimensions(half_image));
+    let texel = vec2<i32>(id.xy);
+    if any(texel >= size) {
+        return;
+    }
+    let center = textureLoad(half_image, texel, 0);
+
+    // The motion of the nearest of the four pixels, which is what `prepare` kept.
+    let full_size = vec2<i32>(textureDimensions(motion));
+    var moved = vec2(0.0);
+    var nearest = 1e9;
+    for (var i = 0; i < 4; i++) {
+        let pixel = min(texel * 2 + vec2(i & 1, i >> 1), full_size - 1);
+        let radius = blur_radius(pixel);
+        if radius < nearest {
+            nearest = radius;
+            moved = textureLoad(motion, pixel, 0).xy;
+        }
+    }
+    let uv = (vec2<f32>(texel) + 0.5) / vec2<f32>(size) - moved;
+    if any(uv < vec2(0.0)) || any(uv > vec2(1.0)) {
+        textureStore(half_image_out, texel, center);
+        return;
+    }
+
+    // What isn't like anything here now has changed or was covered. Small lights stay within
+    // this, as it is six pixels of the full size image wide.
+    var low = center.rgb;
+    var high = center.rgb;
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            let s = textureLoad(half_image, clamp(texel + vec2(x, y), vec2(0), size - 1), 0);
+            low = min(low, s.rgb);
+            high = max(high, s.rgb);
+        }
+    }
+    let before = textureSampleLevel(history, linear_sampler, uv, 0.0);
+    let same = saturate(2.0 - abs(before.a - center.a) / max(abs(center.a) * 0.25, 1.0));
+    let color = mix(center.rgb, clamp(before.rgb, low, high), 0.9 * same);
+    textureStore(half_image_out, texel, vec4(color, center.a));
 }
 
 @if(COMPUTE)
@@ -201,8 +243,8 @@ fn aperture_edge(angle: f32) -> f32 {
     return mix(straight, 1.0, settings.roundness);
 }
 
-/// Interleaved gradient noise. The same every frame: this runs after temporal antialiasing, which
-/// would otherwise average it out.
+/// Interleaved gradient noise. The same every frame, as not every camera has temporal
+/// antialiasing to average it out.
 fn noise(pixel: vec2<f32>) -> f32 {
     return fract(52.9829189 * fract(dot(pixel, vec2(0.06711056, 0.00583715))));
 }
@@ -499,14 +541,7 @@ fn composite(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     if max(largest.x, largest.y) < 0.125 {
         return original;
     }
-    var radius = blur_radius(pixel);
-    // Next to something in focus, stay sharp: as in `prepare`, the depth here may come and go.
-    if settings.jittered != 0u && radius > 0.0 {
-        for (var i = 0; i < 4; i++) {
-            let side = select(vec2(0, i * 2 - 5), vec2(i * 2 - 1, 0), i < 2);
-            radius = min(radius, abs(blur_radius(pixel + side)));
-        }
-    }
+    let radius = blur_radius(pixel);
     // How much of the half size background to use: where it is blurred, and where it is guessed.
     let blurred = max(
         max(smoothstep(1.0, 2.0, radius), smoothstep(2.0, 3.0, -radius)),

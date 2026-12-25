@@ -76,11 +76,11 @@ pub(crate) fn install(render_app: &mut SubApp) {
             Core3d,
             (
                 stamp::<0, Ours>
-                    .after(bevy::anti_alias::taa::temporal_anti_alias)
                     .before(crate::depth_of_field)
                     .in_set(Core3dSystems::EarlyPostProcess),
                 stamp::<1, Ours>
                     .after(crate::depth_of_field)
+                    .before(bevy::anti_alias::taa::temporal_anti_alias)
                     .in_set(Core3dSystems::EarlyPostProcess),
                 stamp::<0, Bevys>
                     .before(bevy::post_process::bloom::bloom)

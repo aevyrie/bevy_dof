@@ -29,6 +29,7 @@ pub struct DepthOfFieldPipeline {
     /// Without and with MSAA, whose depth textures bind differently.
     prepare_layouts: [BindGroupLayoutDescriptor; 2],
     pub(crate) dilate_layout: BindGroupLayoutDescriptor,
+    pub(crate) steady_layout: BindGroupLayoutDescriptor,
     pub(crate) find_lights_layout: BindGroupLayoutDescriptor,
     pub(crate) gather_layout: BindGroupLayoutDescriptor,
     pub(crate) draw_lights_layout: BindGroupLayoutDescriptor,
@@ -87,6 +88,24 @@ pub(crate) fn init_pipeline(
             &BindGroupLayoutEntries::with_indices(
                 ShaderStages::COMPUTE,
                 ((0, settings()), (1, image()), (4, image()), (9, written())),
+            ),
+        ),
+        steady_layout: BindGroupLayoutDescriptor::new(
+            "dof_steady_layout",
+            &BindGroupLayoutEntries::with_indices(
+                ShaderStages::COMPUTE,
+                (
+                    (0, settings()),
+                    (2, depth(false)),
+                    (3, image()),
+                    (7, sampler(SamplerBindingType::Filtering)),
+                    (8, written()),
+                    (
+                        14,
+                        texture_2d(TextureSampleType::Float { filterable: true }),
+                    ),
+                    (15, image()),
+                ),
             ),
         ),
         find_lights_layout: BindGroupLayoutDescriptor::new(
@@ -166,6 +185,8 @@ pub struct DepthOfFieldPipelines {
     pub(crate) multisampled: bool,
     pub(crate) prepare: CachedComputePipelineId,
     pub(crate) dilate: CachedComputePipelineId,
+    /// Only without MSAA.
+    pub(crate) steady: Option<CachedComputePipelineId>,
     pub(crate) find_lights: CachedComputePipelineId,
     pub(crate) gather: CachedRenderPipelineId,
     pub(crate) smooth: CachedRenderPipelineId,
@@ -282,6 +303,7 @@ impl DepthOfFieldPipeline {
         DepthOfFieldPipelines {
             multisampled,
             draw_lights,
+            steady: (!multisampled).then(|| compute("steady", &self.steady_layout)),
             find_lights: compute("find_lights", &self.find_lights_layout),
             prepare: compute("prepare", self.prepare_layout(multisampled)),
             dilate: compute("dilate", &self.dilate_layout),

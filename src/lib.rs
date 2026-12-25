@@ -11,12 +11,15 @@ mod timing;
 
 use bevy::{
     camera::{PhysicalCameraParameters, Projection, TonemappingPass},
-    core_pipeline::schedule::{Core3d, Core3dSystems},
+    core_pipeline::{
+        prepass::{MotionVectorPrepass, ViewPrepassTextures},
+        schedule::{Core3d, Core3dSystems},
+    },
+    diagnostic::FrameCount,
     ecs::{query::QueryItem, system::lifetimeless::Read},
     prelude::*,
     render::{
         Render, RenderApp, RenderStartup, RenderSystems,
-        camera::TemporalJitter,
         diagnostic::RecordDiagnostics,
         extract_component::{
             ComponentUniforms, DynamicUniformIndex, ExtractComponent, ExtractComponentPlugin,
@@ -63,7 +66,7 @@ const GUESSED_FORMAT: TextureFormat = TextureFormat::R8Unorm;
 /// The amount of blur follows from the focal distance, f-number, sensor height and field of view,
 /// and matches Bevy's own depth of field with the same settings.
 ///
-/// It runs after temporal antialiasing, and before motion blur and bloom.
+/// It runs before temporal antialiasing, motion blur and bloom.
 ///
 /// Limitations:
 /// - What a blurred thing in the foreground hides isn't in the image, so the background seen
@@ -137,11 +140,10 @@ pub struct DepthOfFieldUniform {
     blades: u32,
     roundness: f32,
     rotation: f32,
-    jittered: u32,
 }
 
 impl DepthOfFieldUniform {
-    fn new(settings: &DepthOfField, projection: &Projection, jittered: bool) -> Option<Self> {
+    fn new(settings: &DepthOfField, projection: &Projection) -> Option<Self> {
         // The height of the view at the focal distance.
         let view_height = match projection {
             Projection::Perspective(p) => 2.0 * settings.focal_distance * (0.5 * p.fov).tan(),
@@ -172,7 +174,6 @@ impl DepthOfFieldUniform {
             blades: settings.blades,
             roundness: settings.roundness.clamp(0.0, 1.0),
             rotation: settings.rotation,
-            jittered: jittered as u32,
         })
     }
 }
@@ -187,14 +188,12 @@ impl SyncComponent<RenderApp> for DepthOfField {
 }
 
 impl ExtractComponent<RenderApp> for DepthOfField {
-    type QueryData = (Read<Self>, Read<Projection>, Has<TemporalJitter>);
+    type QueryData = (Read<Self>, Read<Projection>);
     type QueryFilter = With<Camera>;
     type Out = DepthOfFieldUniform;
 
-    fn extract_component(
-        (settings, projection, jittered): QueryItem<Self::QueryData>,
-    ) -> Option<Self::Out> {
-        DepthOfFieldUniform::new(settings, projection, jittered)
+    fn extract_component((settings, projection): QueryItem<Self::QueryData>) -> Option<Self::Out> {
+        DepthOfFieldUniform::new(settings, projection)
     }
 }
 
@@ -214,6 +213,9 @@ pub struct DepthOfFieldLights {
 #[derive(Component)]
 pub struct DepthOfFieldTextures {
     half_image: CachedTexture,
+    /// The half size image averaged over the last frames: this frame's, and the last one's. Only
+    /// with motion vectors, and without MSAA.
+    steadied: Option<[CachedTexture; 2]>,
     /// Without the lights that are drawn separately.
     without_lights: CachedTexture,
     tiles: CachedTexture,
@@ -251,12 +253,14 @@ impl Plugin for DepthOfFieldPlugin {
                         .ambiguous_with_all(),
                 ),
             )
+            // Temporal antialiasing makes small bright things flicker, which would show in the whole
+            // disc each blurs into. Its depth is also of this frame, unlike the image after it.
             // Motion blur and bloom are in the next set, `PostProcess`: things blur by their
             // motion while the shutter is open, however sharp the lens made them.
             .add_systems(
                 Core3d,
                 depth_of_field
-                    .after(bevy::anti_alias::taa::temporal_anti_alias)
+                    .before(bevy::anti_alias::taa::temporal_anti_alias)
                     .in_set(Core3dSystems::EarlyPostProcess),
             );
         #[cfg(feature = "timing")]
@@ -274,9 +278,10 @@ fn prepare_textures(
     mut commands: Commands,
     device: Res<RenderDevice>,
     mut cache: ResMut<TextureCache>,
-    views: Query<(Entity, &ViewTarget), With<DepthOfFieldUniform>>,
+    frames: Res<FrameCount>,
+    views: Query<(Entity, &ViewTarget, &Msaa, Has<MotionVectorPrepass>), With<DepthOfFieldUniform>>,
 ) {
-    for (entity, target) in &views {
+    for (entity, target, msaa, has_motion) in &views {
         let size = target.main_texture().size();
         let half_size = UVec2::new(size.width.div_ceil(2), size.height.div_ceil(2));
         let mut texture = |label, format, size: UVec2, usage| {
@@ -303,7 +308,16 @@ fn prepare_textures(
             TextureUsages::STORAGE_BINDING,
             TextureUsages::RENDER_ATTACHMENT,
         );
+        let steadied = (has_motion && *msaa == Msaa::Off).then(|| {
+            let mut pair = ["dof_steadied_1", "dof_steadied_2"]
+                .map(|label| texture(label, FORMAT, half_size, written));
+            if frames.0 % 2 == 1 {
+                pair.reverse();
+            }
+            pair
+        });
         commands.entity(entity).insert(DepthOfFieldTextures {
+            steadied,
             half_image: texture("dof_half_image", FORMAT, half_size, written),
             without_lights: texture("dof_without_lights", FORMAT, half_size, written),
             tiles: texture("dof_tiles", FORMAT, tiles, written),
@@ -366,6 +380,7 @@ fn drawn_to(view: &TextureView) -> Option<RenderPassColorAttachment<'_>> {
 }
 
 /// Draws the depth of field of one view.
+#[allow(clippy::type_complexity)]
 pub fn depth_of_field(
     view: ViewQuery<(
         &ViewTarget,
@@ -374,13 +389,14 @@ pub fn depth_of_field(
         &DepthOfFieldTextures,
         &DepthOfFieldLights,
         &DynamicUniformIndex<DepthOfFieldUniform>,
+        Option<&ViewPrepassTextures>,
     )>,
     pipeline: Res<DepthOfFieldPipeline>,
     pipeline_cache: Res<PipelineCache>,
     uniforms: Res<ComponentUniforms<DepthOfFieldUniform>>,
     mut ctx: RenderContext,
 ) {
-    let (target, depth, pipelines, textures, lights, uniform_index) = view.into_inner();
+    let (target, depth, pipelines, textures, lights, uniform_index, prepass) = view.into_inner();
     let (
         Some(depth),
         Some(settings),
@@ -410,6 +426,13 @@ pub fn depth_of_field(
     let post_process = target.post_process_write();
     let source = post_process.source;
     let half_image = &textures.half_image.default_view;
+    // Until its pipeline is ready, do without.
+    let steady = textures.steadied.as_ref().and_then(|[now, last]| {
+        let motion = prepass?.motion_vectors_view()?;
+        let pipeline = pipeline_cache.get_compute_pipeline(pipelines.steady?)?;
+        Some((pipeline, &now.default_view, &last.default_view, motion))
+    });
+    let steadied = steady.map_or(half_image, |(_, now, ..)| now);
     let without_lights = &textures.without_lights.default_view;
     let tiles = &textures.tiles.default_view;
     let dilated = &textures.dilated_tiles.default_view;
@@ -444,12 +467,28 @@ pub fn depth_of_field(
         &layout(&pipeline.gather_layout),
         &BindGroupEntries::with_indices(((0, settings.clone()), (3, without_lights), (4, dilated))),
     );
+    let steady = steady.map(|(steady, now, last, motion)| {
+        let group = device.create_bind_group(
+            "dof_steady",
+            &layout(&pipeline.steady_layout),
+            &BindGroupEntries::with_indices((
+                (0, settings.clone()),
+                (2, depth),
+                (3, half_image),
+                (7, &pipeline.linear_sampler),
+                (8, now),
+                (14, last),
+                (15, motion),
+            )),
+        );
+        (steady, group)
+    });
     let find_lights_group = device.create_bind_group(
         "dof_find_lights",
         &layout(&pipeline.find_lights_layout),
         &BindGroupEntries::with_indices((
             (0, settings.clone()),
-            (3, half_image),
+            (3, steadied),
             (8, without_lights),
             (11, lights.lights.as_entire_binding()),
             (12, lights.draw_arguments.as_entire_binding()),
@@ -506,6 +545,11 @@ pub fn depth_of_field(
         pass.set_pipeline(dilate);
         pass.set_bind_group(0, &dilate_group, &offset);
         pass.dispatch_workgroups(groups.x.div_ceil(8), groups.y.div_ceil(8), 1);
+        if let Some((steady, group)) = &steady {
+            pass.set_pipeline(steady);
+            pass.set_bind_group(0, group, &offset);
+            pass.dispatch_workgroups(groups.x, groups.y, 1);
+        }
         pass.set_pipeline(find_lights);
         pass.set_bind_group(0, &find_lights_group, &offset);
         pass.dispatch_workgroups(groups.x, groups.y, 1);
