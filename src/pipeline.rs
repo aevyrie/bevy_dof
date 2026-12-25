@@ -408,27 +408,32 @@ pub(crate) fn init_pipelines(
     });
 
     let composite_layouts = [false, true].map(|multisampled| {
-        BindGroupLayoutDescriptor::new(
-            "dof_composite_layout",
-            &BindGroupLayoutEntries::sequential(
-                ShaderStages::FRAGMENT,
-                (
-                    settings(),
-                    // The view's image
-                    image(),
-                    depth(multisampled),
-                    // Dilated tiles
-                    image(),
-                    // Background
-                    sampled_image(),
-                    // Foreground
-                    sampled_image(),
-                    // Guessed
-                    sampled_image(),
-                    linear_sampler(),
-                ),
+        let mut entries = BindGroupLayoutEntries::sequential(
+            ShaderStages::FRAGMENT,
+            (
+                settings(),
+                // The view's image
+                sampled_image(),
+                depth(multisampled),
+                // Dilated tiles
+                image(),
+                // Background
+                sampled_image(),
+                // Foreground
+                sampled_image(),
+                // Guessed
+                sampled_image(),
+                linear_sampler(),
             ),
         )
+        .to_vec();
+        if !multisampled {
+            entries.extend_from_slice(&BindGroupLayoutEntries::with_indices(
+                ShaderStages::FRAGMENT,
+                ((8, sampler(SamplerBindingType::NonFiltering)),),
+            ));
+        }
+        BindGroupLayoutDescriptor::new("dof_composite_layout", &entries)
     });
 
     commands.insert_resource(DepthOfFieldPipelines {
