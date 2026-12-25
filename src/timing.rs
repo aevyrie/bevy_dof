@@ -1,5 +1,6 @@
 //! GPU timing, for measuring: with the `timing` feature, every 120 frames the time that depth of
-//! field took is logged as percentiles, this crate's or Bevy's, whichever the camera has.
+//! field took is logged as percentiles, this crate's or Bevy's, whichever the camera has. The first
+//! 120 are left out, as the GPU's clock speed is still settling.
 //!
 //! The time is between the ends of two one-texel render passes, just before and just after, each
 //! reading the image the effect reads or writes, so that they wait for it. Metal has no timestamps
@@ -13,7 +14,7 @@
 
 use bevy::{
     core_pipeline::schedule::{Core3d, Core3dSystems},
-    post_process::dof as bevy_dof,
+    post_process::dof as builtin,
     prelude::*,
     render::{
         Render, RenderStartup, RenderSystems,
@@ -52,6 +53,8 @@ struct Slot {
     resolve: wgpu::Buffer,
     readback: wgpu::Buffer,
     state: Arc<AtomicU8>,
+    /// Whose depth of field it timed.
+    label: Mutex<&'static str>,
 }
 
 #[derive(Resource)]
@@ -61,12 +64,39 @@ struct Timing {
     marker_target: wgpu::TextureView,
     slots: Vec<Slot>,
     period_ns: f32,
-    /// This frame's slot, and each frame's time so far, in milliseconds.
-    state: Mutex<(usize, Vec<f64>)>,
+    state: Mutex<State>,
 }
 
-type Ours = With<crate::DepthOfFieldUniform>;
-type Bevys = With<bevy_dof::DepthOfFieldUniform>;
+#[derive(Default)]
+struct State {
+    /// This frame's slot.
+    slot: usize,
+    /// Whose depth of field `times` are of.
+    label: &'static str,
+    /// Each frame's time so far, in milliseconds.
+    times: Vec<f64>,
+    /// Whether the first frames, before the GPU settled at its clock speed, were left out.
+    settled: bool,
+}
+
+/// How many frames each line of the log is of.
+const FRAMES: usize = 120;
+
+/// What a view has that uses an implementation of depth of field.
+trait Implementation: Component {
+    const LABEL: &'static str;
+}
+
+type Ours = crate::uniform::DepthOfFieldUniform;
+type Bevys = builtin::DepthOfFieldUniform;
+
+impl Implementation for Ours {
+    const LABEL: &'static str = "bevy_dof";
+}
+
+impl Implementation for Bevys {
+    const LABEL: &'static str = "Bevy's";
+}
 
 pub(crate) fn install(render_app: &mut SubApp) {
     render_app
@@ -161,6 +191,7 @@ fn init(mut commands: Commands, device: Res<RenderDevice>, queue: Res<RenderQueu
                 resolve: buffer(wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC),
                 readback: buffer(wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST),
                 state: default(),
+                label: default(),
             })
             .collect(),
         period_ns: queue.get_timestamp_period(),
@@ -170,18 +201,19 @@ fn init(mut commands: Commands, device: Res<RenderDevice>, queue: Res<RenderQueu
 }
 
 /// Writes timestamp `INDEX` once everything before it that the view's image depends on is done.
-fn stamp<const INDEX: u32, F: bevy::ecs::query::QueryFilter + 'static>(
-    view: ViewQuery<&ViewTarget, F>,
+fn stamp<const INDEX: u32, F: Implementation>(
+    view: ViewQuery<&ViewTarget, With<F>>,
     timing: Option<Res<Timing>>,
     mut ctx: RenderContext,
 ) {
     let Some(timing) = timing else { return };
-    let slot = &timing.slots[timing.state.lock().unwrap().0];
+    let slot = &timing.slots[timing.state.lock().unwrap().slot];
     let expected = if INDEX == 0 { FREE } else { STAMPED };
     if slot.state.load(Ordering::Acquire) != expected {
         return;
     }
     slot.state.store(STAMPED, Ordering::Release);
+    *slot.label.lock().unwrap() = F::LABEL;
     let image: &wgpu::TextureView = view.into_inner().main_texture_view();
     let group = timing.device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("dof_timing_marker"),
@@ -223,7 +255,7 @@ fn stamp<const INDEX: u32, F: bevy::ecs::query::QueryFilter + 'static>(
 fn read_back(timing: Option<Res<Timing>>, queue: Res<RenderQueue>) {
     let Some(timing) = timing else { return };
     let mut state = timing.state.lock().unwrap();
-    let slot = &timing.slots[state.0];
+    let slot = &timing.slots[state.slot];
     if slot.state.load(Ordering::Acquire) == STAMPED {
         let mut encoder = timing.device.create_command_encoder(&default());
         encoder.resolve_query_set(&slot.queries, 0..2, &slot.resolve, 0);
@@ -240,16 +272,22 @@ fn read_back(timing: Option<Res<Timing>>, queue: Res<RenderQueue>) {
                 );
             });
     }
-    state.0 = (state.0 + 1) % RING;
+    state.slot = (state.slot + 1) % RING;
     for slot in &timing.slots {
         match slot.state.load(Ordering::Acquire) {
             MAPPED => {
                 if let Ok(bytes) = slot.readback.slice(..).get_mapped_range() {
                     let at = |i: usize| u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
                     let ms = at(8).wrapping_sub(at(0)) as f64 * timing.period_ns as f64 * 1e-6;
+                    let label = *slot.label.lock().unwrap();
+                    if state.label != label {
+                        state.label = label;
+                        state.settled = false;
+                        state.times.clear();
+                    }
                     // Clocks can jump.
                     if ms > 0.0 && ms < 1000.0 {
-                        state.1.push(ms);
+                        state.times.push(ms);
                     }
                 }
             }
@@ -259,12 +297,17 @@ fn read_back(timing: Option<Res<Timing>>, queue: Res<RenderQueue>) {
         slot.readback.unmap();
         slot.state.store(FREE, Ordering::Release);
     }
-    if state.1.len() >= 120 {
-        let mut times = std::mem::take(&mut state.1);
+    if state.times.len() >= FRAMES {
+        let mut times = std::mem::take(&mut state.times);
+        if !state.settled {
+            state.settled = true;
+            return;
+        }
         times.sort_by(f64::total_cmp);
         let at = |percent: usize| times[(times.len() - 1) * percent / 100];
         info!(
-            "depth of field timing, GPU ms over {} frames: min {:.3}, p10 {:.3}, median {:.3}, p90 {:.3}, max {:.3}",
+            "depth of field timing, {}, GPU ms over {} frames: min {:.3}, p10 {:.3}, median {:.3}, p90 {:.3}, max {:.3}",
+            state.label,
             times.len(),
             at(0),
             at(10),

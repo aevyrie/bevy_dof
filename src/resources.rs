@@ -1,0 +1,241 @@
+use bevy::{
+    core_pipeline::prepass::MotionVectorPrepass,
+    image::ToExtents,
+    prelude::*,
+    render::{
+        render_resource::{
+            Buffer, BufferDescriptor, BufferInitDescriptor, BufferUsages, TextureDescriptor,
+            TextureDimension, TextureFormat, TextureUsages, TextureView,
+        },
+        renderer::{RenderDevice, RenderQueue},
+        texture::{CachedTexture, TextureCache},
+    },
+};
+
+use crate::uniform::DepthOfFieldUniform;
+
+/// Pixels of the half size image along each side of a tile.
+pub(crate) const TILE_SIZE: u32 = 8;
+/// The format of the textures between the passes.
+pub(crate) const FORMAT: TextureFormat = TextureFormat::Rgba16Float;
+/// The format of how much of the background is guessed.
+pub(crate) const GUESSED_FORMAT: TextureFormat = TextureFormat::R8Unorm;
+
+/// The bytes of a `Light` in `light.wesl`.
+const LIGHT_SIZE: u64 = 32;
+/// There is room for lights in one of this many pixels of the half size image. When there are more,
+/// which are drawn can change from frame to frame.
+const PIXELS_PER_LIGHT: u64 = 8;
+
+/// The textures between the passes.
+#[derive(Component)]
+pub struct DepthOfFieldTextures {
+    pub(crate) half_image: CachedTexture,
+    /// The half size image averaged over the last frames.
+    pub(crate) filtered_image: CachedTexture,
+    /// Without the lights that are drawn separately.
+    pub(crate) image_without_lights: CachedTexture,
+    pub(crate) tiles: CachedTexture,
+    pub(crate) dilated_tiles: CachedTexture,
+    pub(crate) layers: LayerTextures,
+    pub(crate) smoothed_layers: LayerTextures,
+}
+
+/// See `Layers` in `layers.wesl`.
+pub(crate) struct LayerTextures {
+    pub(crate) background: CachedTexture,
+    pub(crate) foreground: CachedTexture,
+    pub(crate) guessed: CachedTexture,
+}
+
+/// The half size image averaged over the frames up to the last one, and up to this one. Only with
+/// motion vectors, and without MSAA.
+///
+/// This doesn't use the [`TextureCache`], which could give a view the history of another.
+#[derive(Component)]
+pub struct DepthOfFieldHistory {
+    textures: [TextureView; 2],
+    size: UVec2,
+    /// Which of the textures is of this frame.
+    current: usize,
+}
+
+impl DepthOfFieldHistory {
+    pub(crate) fn last(&self) -> &TextureView {
+        &self.textures[1 - self.current]
+    }
+
+    pub(crate) fn current(&self) -> &TextureView {
+        &self.textures[self.current]
+    }
+}
+
+/// The small bright things that `find_lights.wesl` found, and the arguments to draw them.
+#[derive(Component)]
+pub struct DepthOfFieldLights {
+    pub(crate) lights: Buffer,
+    pub(crate) draw_arguments: Buffer,
+    half_size: UVec2,
+}
+
+fn texture_descriptor(
+    label: &'static str,
+    size: UVec2,
+    format: TextureFormat,
+    usage: TextureUsages,
+) -> TextureDescriptor<'static> {
+    TextureDescriptor {
+        label: Some(label),
+        size: size.to_extents(),
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: TextureDimension::D2,
+        format,
+        usage: usage | TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    }
+}
+
+/// Lets the passes read the depth texture.
+pub(crate) fn configure_depth_usages(mut cameras: Query<&mut Camera3d, With<DepthOfFieldUniform>>) {
+    for mut camera in &mut cameras {
+        camera.depth_texture_usages.0 |= TextureUsages::TEXTURE_BINDING.bits();
+    }
+}
+
+/// When the GPU was lost and recovered, removes what was made on the old one.
+pub(crate) fn remove_old_buffers(
+    mut commands: Commands,
+    views: Query<Entity, Or<(With<DepthOfFieldHistory>, With<DepthOfFieldLights>)>>,
+) {
+    for view in &views {
+        commands
+            .entity(view)
+            .remove::<(DepthOfFieldHistory, DepthOfFieldLights)>();
+    }
+}
+
+pub(crate) fn prepare_textures(
+    mut commands: Commands,
+    device: Res<RenderDevice>,
+    mut cache: ResMut<TextureCache>,
+    views: Query<(Entity, &DepthOfFieldUniform)>,
+) {
+    for (view, uniform) in &views {
+        let half_size = uniform.half_size();
+        let tile_count = half_size.map(|n| n.div_ceil(TILE_SIZE));
+        let mut storage = |label, size| {
+            cache.get(
+                &device,
+                texture_descriptor(label, size, FORMAT, TextureUsages::STORAGE_BINDING),
+            )
+        };
+        let half_image = storage("dof_half_image", half_size);
+        let filtered_image = storage("dof_filtered_image", half_size);
+        let image_without_lights = storage("dof_image_without_lights", half_size);
+        let tiles = storage("dof_tiles", tile_count);
+        let dilated_tiles = storage("dof_dilated_tiles", tile_count);
+        let mut attachment = |label, format| {
+            cache.get(
+                &device,
+                texture_descriptor(label, half_size, format, TextureUsages::RENDER_ATTACHMENT),
+            )
+        };
+        commands.entity(view).insert(DepthOfFieldTextures {
+            half_image,
+            filtered_image,
+            image_without_lights,
+            tiles,
+            dilated_tiles,
+            layers: LayerTextures {
+                background: attachment("dof_background", FORMAT),
+                foreground: attachment("dof_foreground", FORMAT),
+                guessed: attachment("dof_guessed", GUESSED_FORMAT),
+            },
+            smoothed_layers: LayerTextures {
+                background: attachment("dof_smoothed_background", FORMAT),
+                foreground: attachment("dof_smoothed_foreground", FORMAT),
+                guessed: attachment("dof_smoothed_guessed", GUESSED_FORMAT),
+            },
+        });
+    }
+}
+
+pub(crate) fn prepare_history(
+    mut commands: Commands,
+    device: Res<RenderDevice>,
+    mut views: Query<(
+        Entity,
+        &DepthOfFieldUniform,
+        &Msaa,
+        Has<MotionVectorPrepass>,
+        Option<&mut DepthOfFieldHistory>,
+    )>,
+) {
+    for (view, uniform, msaa, has_motion_vectors, history) in &mut views {
+        if !has_motion_vectors || *msaa != Msaa::Off {
+            if history.is_some() {
+                commands.entity(view).remove::<DepthOfFieldHistory>();
+            }
+            continue;
+        }
+        let size = uniform.half_size();
+        if let Some(mut history) = history
+            && history.size == size
+        {
+            history.current = 1 - history.current;
+            continue;
+        }
+        // New textures are all 0, which `temporal_filter.wesl` takes for no history.
+        let texture = |label| {
+            device
+                .create_texture(&texture_descriptor(
+                    label,
+                    size,
+                    FORMAT,
+                    TextureUsages::STORAGE_BINDING,
+                ))
+                .create_view(&default())
+        };
+        commands.entity(view).insert(DepthOfFieldHistory {
+            textures: ["dof_history_a", "dof_history_b"].map(texture),
+            size,
+            current: 0,
+        });
+    }
+}
+
+pub(crate) fn prepare_lights(
+    mut commands: Commands,
+    device: Res<RenderDevice>,
+    queue: Res<RenderQueue>,
+    views: Query<(Entity, &DepthOfFieldUniform, Option<&DepthOfFieldLights>)>,
+) {
+    // A `DrawIndirectArgs` with four corners each, and no lights yet.
+    let arguments = [4_u32, 0, 0, 0];
+    let arguments: &[u8] = &arguments.map(u32::to_ne_bytes).concat();
+    for (view, uniform, lights) in &views {
+        let half_size = uniform.half_size();
+        if let Some(lights) = lights
+            && lights.half_size == half_size
+        {
+            queue.write_buffer(&lights.draw_arguments, 0, arguments);
+            continue;
+        }
+        let pixels = half_size.x as u64 * half_size.y as u64;
+        commands.entity(view).insert(DepthOfFieldLights {
+            lights: device.create_buffer(&BufferDescriptor {
+                label: Some("dof_lights"),
+                size: pixels.div_ceil(PIXELS_PER_LIGHT) * LIGHT_SIZE,
+                usage: BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            }),
+            draw_arguments: device.create_buffer_with_data(&BufferInitDescriptor {
+                label: Some("dof_draw_arguments"),
+                contents: arguments,
+                usage: BufferUsages::STORAGE | BufferUsages::INDIRECT | BufferUsages::COPY_DST,
+            }),
+            half_size,
+        });
+    }
+}

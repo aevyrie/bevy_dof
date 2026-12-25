@@ -2,20 +2,24 @@
 name = "bevy_dof"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.100.0"
+description = "Depth of field for Bevy, with separate layers for what is nearer than the focus and beyond it"
+repository = "https://github.com/aevyrie/bevy_dof"
 license = "MIT OR Apache-2.0"
+keywords = ["bevy", "graphics", "rendering", "bokeh"]
 publish = false
 
 [dependencies]
-# Bevy's main branch, pinned to the same commit as bevy_lens_flare. `webgpu` only affects the web
-# build.
-bevy = { git = "https://github.com/bevyengine/bevy", rev = "277894e176939340d808f8e277536874b20c7229", features = ["webgpu"] }
+# Bevy's main branch, pinned to the same commit as bevy_lens_flare.
+bevy = { git = "https://github.com/bevyengine/bevy", rev = "277894e176939340d808f8e277536874b20c7229", default-features = false, features = ["3d_bevy_render", "bevy_log"] }
 # Timestamp queries for the `timing` feature. Same version as Bevy's, so the types unify.
 wgpu = { version = "30", default-features = false, optional = true }
 
 [dev-dependencies]
 half = "2"
-# For Sponza's JPEG textures, and less noisy reflections.
-bevy = { git = "https://github.com/bevyengine/bevy", rev = "277894e176939340d808f8e277536874b20c7229", features = ["jpeg", "bluenoise_texture"] }
+# `jpeg` is for Sponza's textures, `bluenoise_texture` for less noisy reflections, and `webgpu` only
+# affects the web build.
+bevy = { git = "https://github.com/bevyengine/bevy", rev = "277894e176939340d808f8e277536874b20c7229", features = ["bluenoise_texture", "jpeg", "webgpu"] }
 
 [features]
 # Logs the GPU time of depth of field, this one's or Bevy's.
@@ -23,8 +27,41 @@ timing = ["dep:wgpu"]
 
 [[example]]
 name = "dof_eval"
-path = "examples/dof_eval.rs"
 required-features = ["timing"]
+
+# Bevy's.
+[lints.clippy]
+doc_markdown = "warn"
+manual_let_else = "warn"
+match_same_arms = "warn"
+redundant_closure_for_method_calls = "warn"
+redundant_else = "warn"
+semicolon_if_nothing_returned = "warn"
+type_complexity = "allow"
+undocumented_unsafe_blocks = "warn"
+unwrap_or_default = "warn"
+needless_lifetimes = "allow"
+too_many_arguments = "allow"
+nonstandard_macro_braces = "warn"
+
+ptr_as_ptr = "warn"
+ptr_cast_constness = "warn"
+ref_as_ptr = "warn"
+
+too_long_first_doc_paragraph = "allow"
+
+std_instead_of_core = "allow"
+std_instead_of_alloc = "allow"
+alloc_instead_of_core = "allow"
+
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+
+[lints.rust]
+missing_docs = "warn"
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "warn"
+unused_qualifications = "warn"
 
 [profile.release]
 debug = "line-tables-only"

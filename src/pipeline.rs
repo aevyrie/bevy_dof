@@ -1,5 +1,5 @@
 use bevy::{
-    asset::load_embedded_asset,
+    asset::{AssetServer, load_embedded_asset},
     core_pipeline::FullscreenShader,
     prelude::*,
     render::{
@@ -8,8 +8,9 @@ use bevy::{
             BlendOperation, BlendState, CachedComputePipelineId, CachedRenderPipelineId,
             ColorTargetState, ColorWrites, ComputePipelineDescriptor, FilterMode, FragmentState,
             PipelineCache, PrimitiveState, PrimitiveTopology, RenderPipelineDescriptor, Sampler,
-            SamplerBindingType, SamplerDescriptor, ShaderStages, StorageTextureAccess,
-            TextureFormat, TextureSampleType, VertexState,
+            SamplerBindingType, SamplerDescriptor, ShaderStages, SpecializedRenderPipeline,
+            SpecializedRenderPipelines, StorageTextureAccess, TextureFormat, TextureSampleType,
+            VertexState,
             binding_types::{
                 sampler, storage_buffer_read_only_sized, storage_buffer_sized, texture_2d,
                 texture_depth_2d, texture_depth_2d_multisampled, texture_storage_2d,
@@ -19,47 +20,98 @@ use bevy::{
         renderer::RenderDevice,
         view::{ExtractedView, Msaa},
     },
+    shader::ShaderDefVal,
 };
 
-use crate::{DepthOfFieldUniform, FORMAT, GUESSED_FORMAT};
+use crate::{
+    resources::{FORMAT, GUESSED_FORMAT, TILE_SIZE},
+    uniform::DepthOfFieldUniform,
+};
 
 /// What every view's depth of field shares.
 #[derive(Resource)]
-pub struct DepthOfFieldPipeline {
-    /// Without and with MSAA, whose depth textures bind differently.
-    prepare_layouts: [BindGroupLayoutDescriptor; 2],
+pub struct DepthOfFieldPipelines {
+    /// Without and with MSAA, as depth textures bind differently.
+    downsample: [(BindGroupLayoutDescriptor, CachedComputePipelineId); 2],
     pub(crate) dilate_layout: BindGroupLayoutDescriptor,
-    pub(crate) steady_layout: BindGroupLayoutDescriptor,
+    pub(crate) dilate: CachedComputePipelineId,
+    pub(crate) temporal_filter_layout: BindGroupLayoutDescriptor,
+    pub(crate) temporal_filter: CachedComputePipelineId,
     pub(crate) find_lights_layout: BindGroupLayoutDescriptor,
+    pub(crate) find_lights: CachedComputePipelineId,
     pub(crate) gather_layout: BindGroupLayoutDescriptor,
+    pub(crate) gather: CachedRenderPipelineId,
+    pub(crate) smooth_layers_layout: BindGroupLayoutDescriptor,
+    pub(crate) smooth_layers: CachedRenderPipelineId,
     pub(crate) draw_lights_layout: BindGroupLayoutDescriptor,
-    pub(crate) smooth_layout: BindGroupLayoutDescriptor,
+    pub(crate) draw_lights: CachedRenderPipelineId,
     /// Without and with MSAA.
     composite_layouts: [BindGroupLayoutDescriptor; 2],
-    pub(crate) linear_sampler: Sampler,
+    composite_shader: Handle<Shader>,
     fullscreen_shader: FullscreenShader,
+    pub(crate) linear_sampler: Sampler,
+}
+
+impl DepthOfFieldPipelines {
+    pub(crate) fn downsample(
+        &self,
+        msaa: Msaa,
+    ) -> &(BindGroupLayoutDescriptor, CachedComputePipelineId) {
+        &self.downsample[(msaa != Msaa::Off) as usize]
+    }
+
+    pub(crate) fn composite_layout(&self, msaa: Msaa) -> &BindGroupLayoutDescriptor {
+        &self.composite_layouts[(msaa != Msaa::Off) as usize]
+    }
+}
+
+fn shader_defs(multisampled: bool) -> Vec<ShaderDefVal> {
+    let mut defs = vec![ShaderDefVal::UInt("TILE_SIZE".into(), TILE_SIZE)];
+    if multisampled {
+        defs.push("MULTISAMPLED".into());
+    }
+    defs
+}
+
+fn compute_pipeline(
+    cache: &PipelineCache,
+    label: &'static str,
+    layout: &BindGroupLayoutDescriptor,
     shader: Handle<Shader>,
+    multisampled: bool,
+) -> CachedComputePipelineId {
+    cache.queue_compute_pipeline(ComputePipelineDescriptor {
+        label: Some(label.into()),
+        layout: vec![layout.clone()],
+        shader,
+        shader_defs: shader_defs(multisampled),
+        // Every element of workgroup memory is written before it is read.
+        zero_initialize_workgroup_memory: false,
+        ..default()
+    })
 }
 
-impl DepthOfFieldPipeline {
-    pub(crate) fn prepare_layout(&self, multisampled: bool) -> &BindGroupLayoutDescriptor {
-        &self.prepare_layouts[multisampled as usize]
-    }
-
-    pub(crate) fn composite_layout(&self, multisampled: bool) -> &BindGroupLayoutDescriptor {
-        &self.composite_layouts[multisampled as usize]
-    }
+fn color_target(format: TextureFormat, blend: Option<BlendState>) -> Option<ColorTargetState> {
+    Some(ColorTargetState {
+        format,
+        blend,
+        write_mask: ColorWrites::ALL,
+    })
 }
 
-pub(crate) fn init_pipeline(
+pub(crate) fn init_pipelines(
     mut commands: Commands,
     device: Res<RenderDevice>,
+    cache: Res<PipelineCache>,
     fullscreen_shader: Res<FullscreenShader>,
-    assets: Res<AssetServer>,
+    asset_server: Res<AssetServer>,
 ) {
+    let assets = asset_server.as_ref();
     let settings = || uniform_buffer::<DepthOfFieldUniform>(true);
     let image = || texture_2d(TextureSampleType::Float { filterable: false });
-    let written = || texture_storage_2d(FORMAT, StorageTextureAccess::WriteOnly);
+    let sampled_image = || texture_2d(TextureSampleType::Float { filterable: true });
+    let written_image = || texture_storage_2d(FORMAT, StorageTextureAccess::WriteOnly);
+    let linear_sampler = || sampler(SamplerBindingType::Filtering);
     let depth = |multisampled| {
         if multisampled {
             texture_depth_2d_multisampled()
@@ -67,258 +119,301 @@ pub(crate) fn init_pipeline(
             texture_depth_2d()
         }
     };
-    commands.insert_resource(DepthOfFieldPipeline {
-        prepare_layouts: [false, true].map(|multisampled| {
-            BindGroupLayoutDescriptor::new(
-                "dof_prepare_layout",
-                &BindGroupLayoutEntries::with_indices(
-                    ShaderStages::COMPUTE,
-                    (
-                        (0, settings()),
-                        (1, image()),
-                        (2, depth(multisampled)),
-                        (8, written()),
-                        (9, written()),
-                    ),
+
+    let downsample_shader = load_embedded_asset!(assets, "downsample.wesl");
+    let downsample = [false, true].map(|multisampled| {
+        let layout = BindGroupLayoutDescriptor::new(
+            "dof_downsample_layout",
+            &BindGroupLayoutEntries::sequential(
+                ShaderStages::COMPUTE,
+                (
+                    settings(),
+                    // The view's image
+                    image(),
+                    depth(multisampled),
+                    // Half size image (write)
+                    written_image(),
+                    // Tiles (write)
+                    written_image(),
                 ),
-            )
+            ),
+        );
+        let pipeline = compute_pipeline(
+            &cache,
+            "dof_downsample",
+            &layout,
+            downsample_shader.clone(),
+            multisampled,
+        );
+        (layout, pipeline)
+    });
+
+    let dilate_layout = BindGroupLayoutDescriptor::new(
+        "dof_dilate_layout",
+        &BindGroupLayoutEntries::sequential(
+            ShaderStages::COMPUTE,
+            (
+                settings(),
+                // Tiles
+                image(),
+                // Dilated tiles (write)
+                written_image(),
+            ),
+        ),
+    );
+    let dilate = compute_pipeline(
+        &cache,
+        "dof_dilate",
+        &dilate_layout,
+        load_embedded_asset!(assets, "dilate.wesl"),
+        false,
+    );
+
+    let temporal_filter_layout = BindGroupLayoutDescriptor::new(
+        "dof_temporal_filter_layout",
+        &BindGroupLayoutEntries::sequential(
+            ShaderStages::COMPUTE,
+            (
+                settings(),
+                depth(false),
+                // Motion vectors
+                image(),
+                // Half size image
+                image(),
+                // History
+                sampled_image(),
+                linear_sampler(),
+                // Filtered image (write)
+                written_image(),
+                // New history (write)
+                written_image(),
+            ),
+        ),
+    );
+    let temporal_filter = compute_pipeline(
+        &cache,
+        "dof_temporal_filter",
+        &temporal_filter_layout,
+        load_embedded_asset!(assets, "temporal_filter.wesl"),
+        false,
+    );
+
+    let find_lights_layout = BindGroupLayoutDescriptor::new(
+        "dof_find_lights_layout",
+        &BindGroupLayoutEntries::sequential(
+            ShaderStages::COMPUTE,
+            (
+                // Half size image
+                image(),
+                // Image without lights (write)
+                written_image(),
+                // Lights
+                storage_buffer_sized(false, None),
+                // Draw arguments
+                storage_buffer_sized(false, None),
+            ),
+        ),
+    );
+    let find_lights = compute_pipeline(
+        &cache,
+        "dof_find_lights",
+        &find_lights_layout,
+        load_embedded_asset!(assets, "find_lights.wesl"),
+        false,
+    );
+
+    let layer_targets = [FORMAT, FORMAT, GUESSED_FORMAT].map(|format| color_target(format, None));
+    let gather_layout = BindGroupLayoutDescriptor::new(
+        "dof_gather_layout",
+        &BindGroupLayoutEntries::sequential(
+            ShaderStages::FRAGMENT,
+            (
+                settings(),
+                // Image without lights
+                image(),
+                // Dilated tiles
+                image(),
+            ),
+        ),
+    );
+    let gather = cache.queue_render_pipeline(RenderPipelineDescriptor {
+        label: Some("dof_gather".into()),
+        layout: vec![gather_layout.clone()],
+        vertex: fullscreen_shader.to_vertex_state(),
+        fragment: Some(FragmentState {
+            shader: load_embedded_asset!(assets, "gather.wesl"),
+            shader_defs: shader_defs(false),
+            targets: layer_targets.to_vec(),
+            ..default()
         }),
-        dilate_layout: BindGroupLayoutDescriptor::new(
-            "dof_dilate_layout",
-            &BindGroupLayoutEntries::with_indices(
-                ShaderStages::COMPUTE,
-                ((0, settings()), (1, image()), (4, image()), (9, written())),
+        ..default()
+    });
+
+    let smooth_layers_layout = BindGroupLayoutDescriptor::new(
+        "dof_smooth_layers_layout",
+        &BindGroupLayoutEntries::sequential(
+            ShaderStages::FRAGMENT,
+            (
+                // Dilated tiles
+                image(),
+                // Background
+                image(),
+                // Foreground
+                image(),
+                // Guessed
+                image(),
             ),
         ),
-        steady_layout: BindGroupLayoutDescriptor::new(
-            "dof_steady_layout",
-            &BindGroupLayoutEntries::with_indices(
-                ShaderStages::COMPUTE,
-                (
-                    (0, settings()),
-                    (2, depth(false)),
-                    (3, image()),
-                    (7, sampler(SamplerBindingType::Filtering)),
-                    (8, written()),
-                    (
-                        14,
-                        texture_2d(TextureSampleType::Float { filterable: true }),
-                    ),
-                    (15, image()),
-                    (16, written()),
-                ),
-            ),
-        ),
-        find_lights_layout: BindGroupLayoutDescriptor::new(
-            "dof_find_lights_layout",
-            &BindGroupLayoutEntries::with_indices(
-                ShaderStages::COMPUTE,
-                (
-                    (0, settings()),
-                    (3, image()),
-                    (8, written()),
-                    (11, storage_buffer_sized(false, None)),
-                    (12, storage_buffer_sized(false, None)),
-                ),
-            ),
-        ),
-        draw_lights_layout: BindGroupLayoutDescriptor::new(
-            "dof_draw_lights_layout",
-            &BindGroupLayoutEntries::with_indices(
-                ShaderStages::VERTEX_FRAGMENT,
-                (
-                    (0, settings()),
-                    (3, image()),
-                    (13, storage_buffer_read_only_sized(false, None)),
-                ),
-            ),
-        ),
-        gather_layout: BindGroupLayoutDescriptor::new(
-            "dof_gather_layout",
-            &BindGroupLayoutEntries::with_indices(
-                ShaderStages::FRAGMENT,
-                ((0, settings()), (3, image()), (4, image())),
-            ),
-        ),
-        smooth_layout: BindGroupLayoutDescriptor::new(
-            "dof_smooth_layout",
-            &BindGroupLayoutEntries::with_indices(
-                ShaderStages::FRAGMENT,
-                ((4, image()), (5, image()), (6, image()), (10, image())),
-            ),
-        ),
-        composite_layouts: [false, true].map(|multisampled| {
-            BindGroupLayoutDescriptor::new(
-                "dof_composite_layout",
-                &BindGroupLayoutEntries::with_indices(
-                    ShaderStages::FRAGMENT,
-                    (
-                        (0, settings()),
-                        (1, image()),
-                        (2, depth(multisampled)),
-                        (4, image()),
-                        (5, image()),
-                        (6, texture_2d(TextureSampleType::Float { filterable: true })),
-                        (7, sampler(SamplerBindingType::Filtering)),
-                        (
-                            10,
-                            texture_2d(TextureSampleType::Float { filterable: true }),
-                        ),
-                    ),
-                ),
-            )
+    );
+    let smooth_layers = cache.queue_render_pipeline(RenderPipelineDescriptor {
+        label: Some("dof_smooth_layers".into()),
+        layout: vec![smooth_layers_layout.clone()],
+        vertex: fullscreen_shader.to_vertex_state(),
+        fragment: Some(FragmentState {
+            shader: load_embedded_asset!(assets, "smooth_layers.wesl"),
+            shader_defs: shader_defs(false),
+            targets: layer_targets.to_vec(),
+            ..default()
         }),
+        ..default()
+    });
+
+    let draw_lights_layout = BindGroupLayoutDescriptor::new(
+        "dof_draw_lights_layout",
+        &BindGroupLayoutEntries::sequential(
+            ShaderStages::VERTEX_FRAGMENT,
+            (
+                settings(),
+                // Half size image
+                image(),
+                // Lights
+                storage_buffer_read_only_sized(false, None),
+            ),
+        ),
+    );
+    let draw_lights_shader = load_embedded_asset!(assets, "draw_lights.wesl");
+    let add = BlendComponent {
+        src_factor: BlendFactor::One,
+        dst_factor: BlendFactor::One,
+        operation: BlendOperation::Add,
+    };
+    let add = Some(BlendState {
+        color: add,
+        alpha: add,
+    });
+    let draw_lights = cache.queue_render_pipeline(RenderPipelineDescriptor {
+        label: Some("dof_draw_lights".into()),
+        layout: vec![draw_lights_layout.clone()],
+        vertex: VertexState {
+            shader: draw_lights_shader.clone(),
+            shader_defs: shader_defs(false),
+            ..default()
+        },
+        primitive: PrimitiveState {
+            topology: PrimitiveTopology::TriangleStrip,
+            ..default()
+        },
+        fragment: Some(FragmentState {
+            shader: draw_lights_shader,
+            shader_defs: shader_defs(false),
+            targets: vec![color_target(FORMAT, add); 2],
+            ..default()
+        }),
+        ..default()
+    });
+
+    let composite_layouts = [false, true].map(|multisampled| {
+        BindGroupLayoutDescriptor::new(
+            "dof_composite_layout",
+            &BindGroupLayoutEntries::sequential(
+                ShaderStages::FRAGMENT,
+                (
+                    settings(),
+                    // The view's image
+                    image(),
+                    depth(multisampled),
+                    // Dilated tiles
+                    image(),
+                    // Background
+                    image(),
+                    // Foreground
+                    sampled_image(),
+                    // Guessed
+                    sampled_image(),
+                    linear_sampler(),
+                ),
+            ),
+        )
+    });
+
+    commands.insert_resource(DepthOfFieldPipelines {
+        downsample,
+        dilate_layout,
+        dilate,
+        temporal_filter_layout,
+        temporal_filter,
+        find_lights_layout,
+        find_lights,
+        gather_layout,
+        gather,
+        smooth_layers_layout,
+        smooth_layers,
+        draw_lights_layout,
+        draw_lights,
+        composite_layouts,
+        composite_shader: load_embedded_asset!(assets, "composite.wesl"),
+        fullscreen_shader: fullscreen_shader.clone(),
         linear_sampler: device.create_sampler(&SamplerDescriptor {
-            label: Some("dof_sampler"),
+            label: Some("dof_linear_sampler"),
             mag_filter: FilterMode::Linear,
             min_filter: FilterMode::Linear,
             ..default()
         }),
-        fullscreen_shader: fullscreen_shader.clone(),
-        shader: load_embedded_asset!(assets.as_ref(), "depth_of_field.wesl"),
     });
 }
 
-/// One view's pipelines.
-#[doc(hidden)]
-#[derive(Component, Clone)]
-pub struct DepthOfFieldPipelines {
-    pub(crate) multisampled: bool,
-    pub(crate) prepare: CachedComputePipelineId,
-    pub(crate) dilate: CachedComputePipelineId,
-    /// Only without MSAA.
-    pub(crate) steady: Option<CachedComputePipelineId>,
-    pub(crate) find_lights: CachedComputePipelineId,
-    pub(crate) gather: CachedRenderPipelineId,
-    pub(crate) smooth: CachedRenderPipelineId,
-    pub(crate) draw_lights: CachedRenderPipelineId,
-    pub(crate) composite: CachedRenderPipelineId,
+#[derive(PartialEq, Eq, Hash, Clone, Copy)]
+pub struct CompositePipelineKey {
+    msaa: Msaa,
+    target_format: TextureFormat,
 }
 
-pub(crate) fn prepare_pipelines(
-    mut commands: Commands,
-    cache: Res<PipelineCache>,
-    pipeline: Res<DepthOfFieldPipeline>,
-    views: Query<(Entity, &ExtractedView, &Msaa), With<DepthOfFieldUniform>>,
-    mut made: Local<
-        bevy::platform::collections::HashMap<(bool, TextureFormat), DepthOfFieldPipelines>,
-    >,
-) {
-    for (entity, view, msaa) in &views {
-        let key = (msaa.samples() > 1, view.target_format);
-        let pipelines = made
-            .entry(key)
-            .or_insert_with(|| pipeline.pipelines(&cache, key.0, key.1));
-        commands.entity(entity).insert(pipelines.clone());
-    }
-}
+impl SpecializedRenderPipeline for DepthOfFieldPipelines {
+    type Key = CompositePipelineKey;
 
-impl DepthOfFieldPipeline {
-    fn pipelines(
-        &self,
-        cache: &PipelineCache,
-        multisampled: bool,
-        format: TextureFormat,
-    ) -> DepthOfFieldPipelines {
-        let mut shader_defs = vec![];
-        if multisampled {
-            shader_defs.push("MULTISAMPLED".into());
-        }
-        let compute = |entry_point: &'static str, layout: &BindGroupLayoutDescriptor| {
-            let mut shader_defs = shader_defs.clone();
-            shader_defs.push("COMPUTE".into());
-            cache.queue_compute_pipeline(ComputePipelineDescriptor {
-                label: Some(format!("dof_{entry_point}").into()),
-                layout: vec![layout.clone()],
-                shader: self.shader.clone(),
-                shader_defs,
-                entry_point: Some(entry_point.into()),
-                // Every element of workgroup memory is written before it is read.
-                zero_initialize_workgroup_memory: false,
-                ..default()
-            })
-        };
-        let draw = |entry_point: &'static str,
-                    layout: &BindGroupLayoutDescriptor,
-                    targets: &[TextureFormat]| {
-            cache.queue_render_pipeline(RenderPipelineDescriptor {
-                label: Some(format!("dof_{entry_point}").into()),
-                layout: vec![layout.clone()],
-                vertex: self.fullscreen_shader.to_vertex_state(),
-                fragment: Some(FragmentState {
-                    shader: self.shader.clone(),
-                    shader_defs: shader_defs.clone(),
-                    entry_point: Some(entry_point.into()),
-                    targets: targets
-                        .iter()
-                        .map(|&format| {
-                            Some(ColorTargetState {
-                                format,
-                                blend: None,
-                                write_mask: ColorWrites::ALL,
-                            })
-                        })
-                        .collect(),
-                    ..default()
-                }),
-                ..default()
-            })
-        };
-        let added = BlendComponent {
-            src_factor: BlendFactor::One,
-            dst_factor: BlendFactor::One,
-            operation: BlendOperation::Add,
-        };
-        let draw_lights = cache.queue_render_pipeline(RenderPipelineDescriptor {
-            label: Some("dof_draw_lights".into()),
-            layout: vec![self.draw_lights_layout.clone()],
-            vertex: VertexState {
-                shader: self.shader.clone(),
-                shader_defs: shader_defs.clone(),
-                entry_point: Some("light_vertex".into()),
-                ..default()
-            },
-            primitive: PrimitiveState {
-                topology: PrimitiveTopology::TriangleStrip,
-                ..default()
-            },
+    fn specialize(&self, key: Self::Key) -> RenderPipelineDescriptor {
+        RenderPipelineDescriptor {
+            label: Some("dof_composite".into()),
+            layout: vec![self.composite_layout(key.msaa).clone()],
+            vertex: self.fullscreen_shader.to_vertex_state(),
             fragment: Some(FragmentState {
-                shader: self.shader.clone(),
-                shader_defs: shader_defs.clone(),
-                entry_point: Some("draw_light".into()),
-                targets: vec![
-                    Some(ColorTargetState {
-                        format: FORMAT,
-                        blend: Some(BlendState {
-                            color: added,
-                            alpha: added,
-                        }),
-                        write_mask: ColorWrites::ALL,
-                    });
-                    2
-                ],
+                shader: self.composite_shader.clone(),
+                shader_defs: shader_defs(key.msaa != Msaa::Off),
+                targets: vec![color_target(key.target_format, None)],
                 ..default()
             }),
             ..default()
-        });
-        DepthOfFieldPipelines {
-            multisampled,
-            draw_lights,
-            steady: (!multisampled).then(|| compute("steady", &self.steady_layout)),
-            find_lights: compute("find_lights", &self.find_lights_layout),
-            prepare: compute("prepare", self.prepare_layout(multisampled)),
-            dilate: compute("dilate", &self.dilate_layout),
-            gather: draw(
-                "gather",
-                &self.gather_layout,
-                &[FORMAT, FORMAT, GUESSED_FORMAT],
-            ),
-            smooth: draw(
-                "smooth_layers",
-                &self.smooth_layout,
-                &[FORMAT, FORMAT, GUESSED_FORMAT],
-            ),
-            composite: draw("composite", self.composite_layout(multisampled), &[format]),
         }
+    }
+}
+
+/// The view's pipeline for `composite.wesl`.
+#[derive(Component)]
+pub struct CompositePipelineId(pub(crate) CachedRenderPipelineId);
+
+pub(crate) fn prepare_composite_pipelines(
+    mut commands: Commands,
+    cache: Res<PipelineCache>,
+    pipelines: Res<DepthOfFieldPipelines>,
+    mut specialized: ResMut<SpecializedRenderPipelines<DepthOfFieldPipelines>>,
+    views: Query<(Entity, &ExtractedView, &Msaa), With<DepthOfFieldUniform>>,
+) {
+    for (entity, view, &msaa) in &views {
+        let key = CompositePipelineKey {
+            msaa,
+            target_format: view.target_format,
+        };
+        let id = specialized.specialize(&cache, &pipelines, key);
+        commands.entity(entity).insert(CompositePipelineId(id));
     }
 }

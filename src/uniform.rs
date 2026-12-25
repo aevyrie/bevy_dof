@@ -1,0 +1,288 @@
+use bevy::{
+    ecs::{query::QueryItem, system::lifetimeless::Read},
+    math::ops,
+    prelude::*,
+    render::{
+        RenderApp, extract_component::ExtractComponent, render_resource::ShaderType,
+        sync_component::SyncComponent,
+    },
+};
+use core::f32::consts::PI;
+
+use crate::{
+    DepthOfField,
+    pipeline::CompositePipelineId,
+    resources::{DepthOfFieldHistory, DepthOfFieldLights, DepthOfFieldTextures},
+};
+
+/// A distance far enough to be infinity, which not every platform can give a shader.
+const FAR: f32 = 1e9;
+/// Limits on [`DepthOfField::max_blur`] and [`DepthOfField::samples`], as with much more the GPU can
+/// take so long that the system resets it.
+const MAX_BLUR: f32 = 0.1;
+const MAX_SAMPLES: u32 = 256;
+
+/// [`DepthOfField`] on the GPU. Must match `DepthOfField` in `utils.wesl`.
+#[derive(Component, ShaderType, Clone, Copy, Debug)]
+pub struct DepthOfFieldUniform {
+    /// The clip matrix's elements that turn depth into a distance: `z_axis.z`, `w_axis.z`,
+    /// `z_axis.w` and `w_axis.w`.
+    depth_from_view: Vec4,
+    /// Where the camera's viewport starts, and its size, in pixels.
+    pub(crate) viewport: UVec4,
+    focal_distance: f32,
+    /// What a distance from the focus is multiplied by for a blur radius in pixels of the half size
+    /// image. In a perspective view, that is then multiplied by the focal distance over the distance.
+    blur_scale: f32,
+    max_depth: f32,
+    /// The largest blur radius, in pixels of the half size image.
+    max_radius: f32,
+    samples: u32,
+    /// Sides of the aperture. Under 3 is a circle.
+    blades: u32,
+    /// From 0 for straight sides to 1 for a circle.
+    roundness: f32,
+    rotation: f32,
+    /// The distance from the aperture's center to the middle of a side and to the farthest corner,
+    /// before and after rounding, for an aperture with the area of a circle of radius 1.
+    aperture_apothem: f32,
+    aperture_reach: f32,
+    /// Whether to forget the last frames.
+    reset: u32,
+}
+
+/// Like [`f32::clamp`], but not a number becomes `low`.
+fn clamp(value: f32, low: f32, high: f32) -> f32 {
+    if value.is_nan() {
+        low
+    } else {
+        value.clamp(low, high)
+    }
+}
+
+impl DepthOfFieldUniform {
+    /// `None` if there is nothing to draw.
+    fn new(settings: &DepthOfField, projection: &Projection, viewport: URect) -> Option<Self> {
+        let size = viewport.size();
+        let samples = settings.samples.min(MAX_SAMPLES);
+        let max_blur = clamp(settings.max_blur, 0.0, MAX_BLUR);
+        if size.x == 0 || size.y == 0 || samples == 0 || max_blur == 0.0 {
+            return None;
+        }
+
+        let focal_distance = clamp(settings.focal_distance, f32::EPSILON, FAR);
+        // The height of the view at the focal distance.
+        let view_height = match projection {
+            Projection::Perspective(p) => 2.0 * focal_distance * ops::tan(0.5 * p.fov),
+            Projection::Orthographic(o) => o.area.height(),
+            Projection::Custom(_) => {
+                once!(warn!(
+                    "Depth of field needs a perspective or an orthographic projection."
+                ));
+                return None;
+            }
+        };
+        let sensor_height = clamp(settings.sensor_height, 0.0, FAR);
+        // As in Bevy's, kept finite when focused within the focal length.
+        let blur_scale = sensor_height
+            / (settings.aperture_f_stops * view_height * (view_height - sensor_height))
+                .max(f32::EPSILON);
+
+        let roundness = clamp(settings.roundness, 0.0, 1.0);
+        let (aperture_apothem, aperture_reach) = if settings.blades < 3 {
+            (1.0, 1.0)
+        } else {
+            let half_side = PI / settings.blades as f32;
+            let apothem = (half_side / ops::tan(half_side)).sqrt();
+            let corner = apothem / ops::cos(half_side);
+            (apothem, corner.lerp(1.0, roundness))
+        };
+
+        let clip_from_view = projection.get_clip_from_view();
+        Some(Self {
+            depth_from_view: Vec4::new(
+                clip_from_view.z_axis.z,
+                clip_from_view.w_axis.z,
+                clip_from_view.z_axis.w,
+                clip_from_view.w_axis.w,
+            ),
+            viewport: UVec4::new(viewport.min.x, viewport.min.y, size.x, size.y),
+            focal_distance,
+            // From a diameter as a fraction of the view's height: half for the radius, and half again
+            // for the half size image.
+            blur_scale: blur_scale * size.y as f32 * 0.25,
+            max_depth: clamp(settings.max_depth, f32::EPSILON, FAR),
+            max_radius: max_blur * size.x as f32 * 0.5,
+            samples,
+            blades: settings.blades,
+            roundness,
+            rotation: if settings.rotation.is_finite() {
+                settings.rotation
+            } else {
+                0.0
+            },
+            aperture_apothem,
+            aperture_reach,
+            reset: settings.reset as u32,
+        })
+    }
+
+    /// The size of the half size image, which covers the viewport.
+    pub(crate) fn half_size(&self) -> UVec2 {
+        self.viewport.zw().map(|n| n.div_ceil(2))
+    }
+}
+
+impl SyncComponent<RenderApp> for DepthOfField {
+    type Target = (
+        DepthOfFieldUniform,
+        CompositePipelineId,
+        DepthOfFieldTextures,
+        DepthOfFieldHistory,
+        DepthOfFieldLights,
+    );
+}
+
+impl ExtractComponent<RenderApp> for DepthOfField {
+    type QueryData = (Read<Self>, Read<Projection>, Read<Camera>);
+    type QueryFilter = ();
+    type Out = DepthOfFieldUniform;
+
+    fn extract_component(
+        (settings, projection, camera): QueryItem<Self::QueryData>,
+    ) -> Option<Self::Out> {
+        if !camera.is_active {
+            return None;
+        }
+        DepthOfFieldUniform::new(settings, projection, camera.physical_viewport_rect()?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy::math::FloatPow;
+
+    const VIEWPORT: URect = URect {
+        min: UVec2::new(10, 20),
+        max: UVec2::new(1290, 740),
+    };
+
+    fn uniform(settings: DepthOfField) -> Option<DepthOfFieldUniform> {
+        DepthOfFieldUniform::new(&settings, &Projection::default(), VIEWPORT)
+    }
+
+    #[test]
+    fn bad_settings_stay_finite() {
+        for bad in [0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let good = DepthOfField::default();
+            for settings in [
+                DepthOfField {
+                    focal_distance: bad,
+                    ..good
+                },
+                DepthOfField {
+                    aperture_f_stops: bad,
+                    ..good
+                },
+                DepthOfField {
+                    sensor_height: bad,
+                    ..good
+                },
+                DepthOfField {
+                    max_depth: bad,
+                    ..good
+                },
+                DepthOfField {
+                    max_blur: bad,
+                    ..good
+                },
+                DepthOfField {
+                    roundness: bad,
+                    ..good
+                },
+                DepthOfField {
+                    rotation: bad,
+                    ..good
+                },
+            ] {
+                let Some(u) = uniform(settings) else {
+                    continue;
+                };
+                for value in [
+                    u.focal_distance,
+                    u.blur_scale,
+                    u.max_depth,
+                    u.max_radius,
+                    u.roundness,
+                    u.rotation,
+                    // The radius of something far away, in a perspective view.
+                    u.blur_scale * (u.max_depth - u.focal_distance) * u.focal_distance
+                        / u.max_depth,
+                ] {
+                    assert!(value.is_finite(), "{settings:?} gives {u:?}");
+                }
+                assert!(u.focal_distance > 0.0 && u.max_depth > 0.0 && u.blur_scale >= 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn costly_settings_are_limited() {
+        let u = uniform(DepthOfField {
+            max_blur: 100.0,
+            samples: u32::MAX,
+            ..default()
+        })
+        .unwrap();
+        assert_eq!(u.samples, MAX_SAMPLES);
+        assert_eq!(u.max_radius, MAX_BLUR * 1280.0 * 0.5);
+    }
+
+    #[test]
+    fn nothing_to_draw() {
+        assert!(
+            uniform(DepthOfField {
+                samples: 0,
+                ..default()
+            })
+            .is_none()
+        );
+        assert!(
+            uniform(DepthOfField {
+                max_blur: 0.0,
+                ..default()
+            })
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn apertures_have_the_area_of_a_circle() {
+        for blades in 3..12 {
+            let u = uniform(DepthOfField {
+                blades,
+                ..default()
+            })
+            .unwrap();
+            let half_side = PI / blades as f32;
+            let area = blades as f32 * u.aperture_apothem.squared() * ops::tan(half_side);
+            assert!((area - PI).abs() < 1e-4, "{blades} blades have area {area}");
+            assert!(u.aperture_reach > 1.0);
+        }
+        let rounded = uniform(DepthOfField {
+            blades: 5,
+            roundness: 1.0,
+            ..default()
+        })
+        .unwrap();
+        assert_eq!(rounded.aperture_reach, 1.0);
+    }
+
+    #[test]
+    fn half_size_covers_odd_viewports() {
+        let viewport = URect::new(0, 0, 1281, 1);
+        let u = DepthOfFieldUniform::new(&default(), &Projection::default(), viewport).unwrap();
+        assert_eq!(u.half_size(), UVec2::new(641, 1));
+    }
+}

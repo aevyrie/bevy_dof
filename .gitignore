@@ -1,5 +1,5 @@
-target
-out
+/target
+/out
+/assets
 .venv
 __pycache__
-assets
