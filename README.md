@@ -35,7 +35,8 @@ Bevy is pinned to `main` at `277894e17`, the same commit as `bevy_lens_flare`; y
 
 It runs before temporal antialiasing, motion blur and bloom. After temporal antialiasing, which makes small bright
 things flicker as they move, the whole disc that each blurs into would flicker. With motion vectors, which temporal
-antialiasing requires, it averages what it blurs over the last frames itself.
+antialiasing requires, it averages what it blurs over the last frames itself, but for lasting lights, which that would
+smear.
 
 ## Results
 
@@ -46,7 +47,7 @@ the tenth of the image's 16x16 blocks with the most error.
 | Scene | This crate | Worst tenth | Bevy (bokeh) | Worst tenth |
 |---|---|---|---|---|
 | `portrait` | 3.9 | 10.1 | 7.8 | 22.3 |
-| `portrait`, with TAA | 5.2 | 12.8 | 8.5 | 22.1 |
+| `portrait`, with TAA | 5.7 | 13.0 | 8.5 | 22.1 |
 | `night` | 7.1 | 22.3 | 12.2 | 38.1 |
 
 These were rendered with a software Vulkan driver (llvmpipe), whose timings say nothing about a GPU's.

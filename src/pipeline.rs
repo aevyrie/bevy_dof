@@ -105,6 +105,7 @@ pub(crate) fn init_pipeline(
                         texture_2d(TextureSampleType::Float { filterable: true }),
                     ),
                     (15, image()),
+                    (16, written()),
                 ),
             ),
         ),

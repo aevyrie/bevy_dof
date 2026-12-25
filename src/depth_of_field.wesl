@@ -5,8 +5,9 @@
 //! 1. `prepare` shrinks the image to half size with each pixel's blur radius, and finds the largest
 //!    radii in each tile.
 //! 2. `dilate` finds the largest radii that reach each tile from the tiles around it.
-//! 3. `steady` averages the image over the last frames, if there are motion vectors. A glint that
-//!    is there in one frame and gone in the next would otherwise be a whole disc that flickers.
+//! 3. `steady` averages the image over the last frames, if there are motion vectors, but keeps
+//!    lasting lights sharp. A glint that is there in one frame and gone in the next would otherwise be a whole
+//!    disc that flickers.
 //! 4. `find_lights` takes small bright things out of the image: the gather's few samples would hit
 //!    them in some pixels and miss them in others.
 //! 5. `gather` makes two layers. The background is everything in focus or beyond, continued behind
@@ -113,9 +114,12 @@ struct Light {
 @if(!COMPUTE)
 @group(0) @binding(13) var<storage, read> lights: array<Light>;
 
-/// What `steady` made in the last frame.
+/// The half size image averaged over the last frames, with how bright it was around each pixel in
+/// alpha.
 @if(COMPUTE)
 @group(0) @binding(14) var history: texture_2d<f32>;
+@if(COMPUTE)
+@group(0) @binding(16) var history_out: texture_storage_2d<rgba16float, write>;
 /// How far each pixel moved since the last frame, as a fraction of the view.
 @if(COMPUTE)
 @group(0) @binding(15) var motion: texture_2d<f32>;
@@ -173,6 +177,25 @@ fn steady(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let center = textureLoad(half_image, texel, 0);
 
+    var low = vec4(center.rgb, 1e9);
+    var high = vec4(center.rgb, 0.0);
+    var now = 0.0;
+    for (var y = -2; y <= 2; y++) {
+        for (var x = -2; x <= 2; x++) {
+            let at = clamp(texel + vec2(x, y), vec2(0), size - 1);
+            let s = textureLoad(half_image, at, 0);
+            let bright = luminance(s.rgb);
+            now += bright / 25.0;
+            low.a = min(low.a, bright);
+            high.a = max(high.a, bright);
+            // Closer, and at a like distance, as what is beside a thing isn't what it looks like.
+            if max(abs(x), abs(y)) < 2 && abs(s.a - center.a) < max(abs(center.a) * 0.25, 1.0) {
+                low = vec4(min(low.rgb, s.rgb), low.a);
+                high = vec4(max(high.rgb, s.rgb), high.a);
+            }
+        }
+    }
+
     // The motion of the nearest of the four pixels, which is what `prepare` kept.
     let full_size = vec2<i32>(textureDimensions(motion));
     var moved = vec2(0.0);
@@ -188,23 +211,30 @@ fn steady(@builtin(global_invocation_id) id: vec3<u32>) {
     let uv = (vec2<f32>(texel) + 0.5) / vec2<f32>(size) - moved;
     if any(uv < vec2(0.0)) || any(uv > vec2(1.0)) {
         textureStore(half_image_out, texel, center);
+        textureStore(history_out, texel, vec4(center.rgb, now));
         return;
     }
 
-    // What isn't like anything here now has changed or was covered. Small lights stay within
-    // this, as it is six pixels of the full size image wide.
-    var low = center.rgb;
-    var high = center.rgb;
+    // What isn't like anything here now has changed or was covered.
+    let before = clamp(textureSampleLevel(history, linear_sampler, uv, 0.0), low, high);
+    let average = mix(vec4(center.rgb, now), before, 0.9);
+    textureStore(history_out, texel, average);
+
+    // The average is resampled every frame, which smears small things. So what is small and bright,
+    // and was here before too, is left as it is now, but for how bright the area is.
+    var brightest_before = 0.0;
     for (var y = -1; y <= 1; y++) {
         for (var x = -1; x <= 1; x++) {
-            let s = textureLoad(half_image, clamp(texel + vec2(x, y), vec2(0), size - 1), 0);
-            low = min(low, s.rgb);
-            high = max(high, s.rgb);
+            let at = uv + vec2(f32(x), f32(y)) * 1.5 / vec2<f32>(size);
+            let s = textureSampleLevel(history, linear_sampler, at, 0.0);
+            brightest_before = max(brightest_before, luminance(s.rgb));
         }
     }
-    let before = textureSampleLevel(history, linear_sampler, uv, 0.0);
-    let same = saturate(2.0 - abs(before.a - center.a) / max(abs(center.a) * 0.25, 1.0));
-    let color = mix(center.rgb, clamp(before.rgb, low, high), 0.9 * same);
+    // Brighter than white, too, as an edge between black and white is no light.
+    let stands_out = smoothstep(4.0, 8.0, high.a / (low.a + 0.02)) * smoothstep(4.0, 8.0, high.a);
+    let was_here = smoothstep(0.2, 0.4, brightest_before / max(high.a, 1e-4));
+    let gain = min((average.a + 1e-4) / (now + 1e-4), 2.0);
+    let color = mix(average.rgb, center.rgb * gain, stands_out * was_here);
     textureStore(half_image_out, texel, vec4(color, center.a));
 }
 

@@ -208,14 +208,20 @@ pub struct DepthOfFieldLights {
     draw_arguments: Buffer,
 }
 
+struct Steadied {
+    /// The half size image, averaged over the last frames, but for lasting lights.
+    image: CachedTexture,
+    /// The average up to this frame, and up to the last one. See `history` in the shader.
+    history: [CachedTexture; 2],
+}
+
 /// The textures between the passes.
 #[doc(hidden)]
 #[derive(Component)]
 pub struct DepthOfFieldTextures {
     half_image: CachedTexture,
-    /// The half size image averaged over the last frames: this frame's, and the last one's. Only
-    /// with motion vectors, and without MSAA.
-    steadied: Option<[CachedTexture; 2]>,
+    /// Only with motion vectors, and without MSAA.
+    steadied: Option<Steadied>,
     /// Without the lights that are drawn separately.
     without_lights: CachedTexture,
     tiles: CachedTexture,
@@ -309,12 +315,15 @@ fn prepare_textures(
             TextureUsages::RENDER_ATTACHMENT,
         );
         let steadied = (has_motion && *msaa == Msaa::Off).then(|| {
-            let mut pair = ["dof_steadied_1", "dof_steadied_2"]
+            let mut history = ["dof_history_1", "dof_history_2"]
                 .map(|label| texture(label, FORMAT, half_size, written));
             if frames.0 % 2 == 1 {
-                pair.reverse();
+                history.reverse();
             }
-            pair
+            Steadied {
+                image: texture("dof_steadied", FORMAT, half_size, written),
+                history,
+            }
         });
         commands.entity(entity).insert(DepthOfFieldTextures {
             steadied,
@@ -427,12 +436,13 @@ pub fn depth_of_field(
     let source = post_process.source;
     let half_image = &textures.half_image.default_view;
     // Until its pipeline is ready, do without.
-    let steady = textures.steadied.as_ref().and_then(|[now, last]| {
+    let steady = textures.steadied.as_ref().and_then(|steadied| {
         let motion = prepass?.motion_vectors_view()?;
         let pipeline = pipeline_cache.get_compute_pipeline(pipelines.steady?)?;
-        Some((pipeline, &now.default_view, &last.default_view, motion))
+        let [now, last] = steadied.history.each_ref().map(|t| &t.default_view);
+        Some((pipeline, &steadied.image.default_view, now, last, motion))
     });
-    let steadied = steady.map_or(half_image, |(_, now, ..)| now);
+    let steadied = steady.map_or(half_image, |(_, image, ..)| image);
     let without_lights = &textures.without_lights.default_view;
     let tiles = &textures.tiles.default_view;
     let dilated = &textures.dilated_tiles.default_view;
@@ -467,7 +477,7 @@ pub fn depth_of_field(
         &layout(&pipeline.gather_layout),
         &BindGroupEntries::with_indices(((0, settings.clone()), (3, without_lights), (4, dilated))),
     );
-    let steady = steady.map(|(steady, now, last, motion)| {
+    let steady = steady.map(|(steady, image, now, last, motion)| {
         let group = device.create_bind_group(
             "dof_steady",
             &layout(&pipeline.steady_layout),
@@ -476,9 +486,10 @@ pub fn depth_of_field(
                 (2, depth),
                 (3, half_image),
                 (7, &pipeline.linear_sampler),
-                (8, now),
+                (8, image),
                 (14, last),
                 (15, motion),
+                (16, now),
             )),
         );
         (steady, group)
