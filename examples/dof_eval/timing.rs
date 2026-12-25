@@ -9,7 +9,7 @@
 //! tonemapping together. The camera has `Tonemapping::None` and no bloom, so that nothing else runs
 //! between them.
 
-use crate::{CONFIG, Impl};
+use crate::{CONFIG, Frame, Impl, WARM_UP};
 use bevy::{
     anti_alias::taa::temporal_anti_alias,
     core_pipeline::{
@@ -20,6 +20,7 @@ use bevy::{
     prelude::*,
     render::{
         Render, RenderApp, RenderStartup, RenderSystems,
+        extract_resource::ExtractResourcePlugin,
         render_resource::WgpuFeatures,
         renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery},
         view::ViewTarget,
@@ -82,6 +83,7 @@ struct State {
 const FRAMES: usize = 120;
 
 pub fn plugin(app: &mut App) {
+    app.add_plugins(ExtractResourcePlugin::<Frame>::default());
     let render_app = app.sub_app_mut(RenderApp);
     render_app
         .add_systems(RenderStartup, init)
@@ -185,8 +187,13 @@ fn init(mut commands: Commands, device: Res<RenderDevice>, queue: Res<RenderQueu
 fn stamp<const INDEX: u32>(
     view: ViewQuery<&ViewTarget>,
     timing: Res<Timing>,
+    frame: Res<Frame>,
     mut ctx: RenderContext,
 ) {
+    // Still loading.
+    if frame.0 <= -WARM_UP {
+        return;
+    }
     let slot = &timing.slots[timing.state.lock().unwrap().slot];
     let expected = if INDEX == 0 { FREE } else { STAMPED };
     if slot.state.load(Ordering::Acquire) != expected {

@@ -5,8 +5,11 @@ Standard library only. Files that already exist are skipped, so it is safe to re
 
 - Sponza is from Khronos' glTF sample assets, under the Cryengine Limited License Agreement:
   https://github.com/KhronosGroup/glTF-Sample-Assets/tree/main/Models/Sponza
-- The flight helmet and the environment maps are from Bevy's example assets. See `CREDITS.md` there
-  for their licenses: https://github.com/bevyengine/bevy
+- The flight helmet and the environment maps are from Bevy's example assets:
+  https://github.com/bevyengine/bevy/tree/main/assets
+  Both are originally from Khronos, the helmet under CC0:
+  https://github.com/KhronosGroup/glTF-Sample-Assets/tree/main/Models/FlightHelmet
+  https://github.com/KhronosGroup/glTF-Sample-Environments
 """
 import concurrent.futures
 import json

@@ -74,6 +74,14 @@ impl Config {
             "DOF_TAA and DOF_MSAA don't go together"
         );
         assert!(
+            !(config.msaa && scene.in_courtyard()),
+            "DOF_MSAA doesn't go with the courtyard, which is rendered deferred"
+        );
+        assert!(
+            !(config.orbit && config.dolly),
+            "DOF_ORBIT and DOF_DOLLY don't go together"
+        );
+        assert!(
             implementation != Impl::Truth || config.out.is_some(),
             "DOF_IMPL=truth needs DOF_OUT"
         );

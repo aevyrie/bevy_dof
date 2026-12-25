@@ -6,8 +6,8 @@ use bevy::{
         diagnostic::RecordDiagnostics,
         extract_component::{ComponentUniforms, DynamicUniformIndex},
         render_resource::{
-            BindGroup, BindGroupEntries, ComputePassDescriptor, PipelineCache,
-            RenderPassColorAttachment, RenderPassDescriptor, TextureView,
+            BindGroupEntries, ComputePassDescriptor, PipelineCache, RenderPassColorAttachment,
+            RenderPassDescriptor, TextureView,
         },
         renderer::{RenderContext, ViewQuery},
         view::{Msaa, ViewDepthStencilTexture, ViewTarget},
@@ -123,8 +123,8 @@ pub fn depth_of_field(
         &layout(&pipelines.dilate_layout),
         &BindGroupEntries::sequential((settings.clone(), tiles, dilated_tiles)),
     );
-    let temporal_filter_group: Option<BindGroup> = history.and_then(|(history, prepass)| {
-        Some(device.create_bind_group(
+    let filtered = history.and_then(|(history, prepass)| {
+        let group = device.create_bind_group(
             "dof_temporal_filter",
             &layout(&pipelines.temporal_filter_layout),
             &BindGroupEntries::sequential((
@@ -137,12 +137,10 @@ pub fn depth_of_field(
                 &history.filtered_image,
                 history.current(),
             )),
-        ))
+        );
+        Some((group, &history.filtered_image))
     });
-    let filtered_image = match (&temporal_filter_group, history) {
-        (Some(_), Some((history, _))) => &history.filtered_image,
-        _ => half_image,
-    };
+    let filtered_image = filtered.as_ref().map_or(half_image, |(_, image)| *image);
     let find_lights_group = device.create_bind_group(
         "dof_find_lights",
         &layout(&pipelines.find_lights_layout),
@@ -212,7 +210,7 @@ pub fn depth_of_field(
         pass.set_pipeline(dilate);
         pass.set_bind_group(0, &dilate_group, &settings_offset);
         pass.dispatch_workgroups(dilate_count.x, dilate_count.y, 1);
-        if let Some(group) = &temporal_filter_group {
+        if let Some((group, _)) = &filtered {
             pass.set_pipeline(temporal_filter);
             pass.set_bind_group(0, group, &settings_offset);
             pass.dispatch_workgroups(tile_count.x, tile_count.y, 1);

@@ -332,7 +332,7 @@ pub(crate) fn init_pipelines(
                 (
                     settings(),
                     // The view's image
-                    sampled_image(),
+                    image(),
                     depth(multisampled),
                     // Dilated tiles
                     image(),

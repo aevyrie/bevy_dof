@@ -217,7 +217,7 @@ impl Plugin for DepthOfFieldPlugin {
                     pipeline::prepare_composite_pipelines.in_set(RenderSystems::Prepare),
                     (
                         resources::prepare_textures,
-                        resources::prepare_history,
+                        resources::prepare_history.after(pipeline::prepare_composite_pipelines),
                         resources::prepare_lights,
                     )
                         .in_set(RenderSystems::PrepareResources),

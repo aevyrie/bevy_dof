@@ -37,9 +37,10 @@ fn find_lights(@builtin(global_invocation_id) id: vec3<u32>) {
     var kept = center.rgb;
     let large_enough = smoothstep(DRAWN_RADII.x, DRAWN_RADII.y, abs(center.a));
     if large_enough > 0.0 {
-        // What is around it, half a blur radius away. With the default samples or
-        // so, that is further than the gather's are apart, so anything small enough to give noise is well inside. This doesn't count other
-        // bright things much, or things blurred differently unless there is nothing else.
+        // What is around it, half a blur radius away. With 48 samples the gather's are about a
+        // quarter of a radius apart, so anything small enough to give noise is well inside. This
+        // doesn't count other bright things much, or things blurred differently unless there is
+        // nothing else.
         let apart = max(abs(center.a) * 0.5, 3.0);
         var sum = vec4(0.0);
         for (var i = 0; i < 8; i++) {

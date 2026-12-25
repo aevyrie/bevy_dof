@@ -73,7 +73,6 @@ fn aperture_point(i: u32, turn: f32, jitter: f32) -> AperturePoint {
 
 /// Everything in focus or beyond, blurred by the pixel's own blur radius.
 fn gather_background(position: vec2<f32>, center: vec4<f32>, turn: f32, jitter: f32) -> vec3<f32> {
-    let count = f32(settings.samples);
     var sum = vec4(center.rgb, 1.0) / max(center.a * center.a, 0.5);
     for (var i = 0u; i < settings.samples; i++) {
         let point = aperture_point(i, turn, jitter);

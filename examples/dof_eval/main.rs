@@ -3,7 +3,7 @@
 //!
 //! These environment variables change what it does:
 //!
-//! - `DOF_SCENE`: `portrait` (a subject in focus between things near and far, by day, the default)
+//! - `DOF_SCENE`: `portrait` (a subject in focus between things near and far, by day, the default),
 //!   `night` (the same, dark, before many small bright lights), or `plain` (by day, without the
 //!   checks, which shows whether edges are smooth by themselves). `courtyard` and
 //!   `courtyard_night` are less artificial: flight helmets in Sponza, by day, and by night under
@@ -13,17 +13,17 @@
 //!   `truth`: the average of `DOF_LENS` views (256 by default, 2048 at night) from points across the lens.
 //! - `DOF_OUT=name`: renders offscreen without a window, saves `out/<name>.hdr16` and exits. That is
 //!   the linear image before tonemapping: width and height as little-endian u32, then rows of RGBA
-//!   half floats. `report/compare.py` reads it. Without this, opens a window: Space switches
-//!   implementation, up and down move the focus, left and right change the f-number.
+//!   half floats. `report/compare.py` reads it. Without this or `DOF_TIMING`, opens a window: Space
+//!   switches implementation, up and down move the focus, left and right change the f-number.
 //! - `DOF_SIZE=WxH`: the offscreen size, 1280x720 by default.
 //! - `DOF_FRAMES=n`: saves n frames in a row, as `<name>-0`, `<name>-1` and so on.
 //! - `DOF_ORBIT=1`: over those frames, the camera swings to both sides around what is in focus.
 //!   `DOF_DOLLY=1`: it moves toward it, and the focus follows (with this crate's depth of field).
 //! - `DOF_TAA=1`: temporal antialiasing. The ground truth is antialiased by the average instead.
-//!   `DOF_MSAA=1`: 4x MSAA.
+//!   `DOF_MSAA=1`: 4x MSAA, but not in the courtyard.
 //! - `DOF_FSTOP`, `DOF_FOCUS`, `DOF_BLADES`, `DOF_ROTATION` (in degrees), `DOF_SAMPLES`,
-//!   `DOF_MAX_BLUR`: settings. The ground truth has no largest blur, so it can't be compared where
-//!   that is reached.
+//!   `DOF_MAX_BLUR`: settings. The f-number is 1.4 by default, and the focus 4 m, or 2.6 m in the
+//!   courtyard. The ground truth has no largest blur, so it can't be compared where that is reached.
 //! - `DOF_TIMING=1`: renders offscreen without saving, and logs the GPU time of depth of field every
 //!   120 frames, for `DOF_FRAMES` frames, 600 by default.
 
@@ -45,6 +45,7 @@ use bevy::{
     prelude::*,
     render::{
         Render, RenderApp, RenderPlugin, RenderSystems,
+        extract_resource::ExtractResource,
         render_resource::{
             CachedPipelineState, PipelineCache, TextureDimension, TextureFormat, TextureUsages,
         },
@@ -77,10 +78,16 @@ const SENSOR_HEIGHT: f32 = 0.024;
 struct Offscreen(Handle<Image>);
 
 fn main() {
-    let mut plugins = DefaultPlugins.set(RenderPlugin {
-        synchronous_pipeline_compilation: CONFIG.offscreen(),
-        ..default()
-    });
+    let mut plugins = DefaultPlugins
+        .set(RenderPlugin {
+            synchronous_pipeline_compilation: CONFIG.offscreen(),
+            ..default()
+        })
+        // Without Cargo, Bevy would look beside the executable.
+        .set(AssetPlugin {
+            file_path: concat!(env!("CARGO_MANIFEST_DIR"), "/assets").into(),
+            ..default()
+        });
     if CONFIG.offscreen() {
         plugins = plugins
             .set(WindowPlugin {
@@ -157,7 +164,8 @@ fn check_pipelines(ready: Res<PipelinesReady>, pipelines: Res<PipelineCache>) {
 }
 
 /// The frame that is rendered next, counted from the first that is saved.
-#[derive(Resource)]
+#[derive(Resource, Clone, ExtractResource)]
+#[extract_app(RenderApp)]
 struct Frame(i32);
 
 impl Default for Frame {
@@ -210,7 +218,6 @@ fn setup(
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut images: ResMut<Assets<Image>>,
     implementation: Res<Impl>,
-    windows: Query<&Window>,
     assets: Res<AssetServer>,
     mut loading: ResMut<Loading>,
 ) {
@@ -242,7 +249,7 @@ fn setup(
         _ => {}
     }
     let camera_entity = camera.id();
-    if windows.is_empty() {
+    if CONFIG.offscreen() {
         let mut image = Image::new_fill(
             CONFIG.size.to_extents(),
             TextureDimension::D2,

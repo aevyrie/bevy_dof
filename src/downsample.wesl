@@ -1,7 +1,7 @@
 //! Shrinks the image to half size with each pixel's blur radius in alpha, and finds the largest
 //! blur radii in each tile.
 
-import package::utils::{DepthOfField, TILE_SIZE, blur_radius, finite, full_size_pixel, luminance};
+import package::utils::{DepthOfField, TILE_SIZE, blur_radius, finite, full_size_pixel};
 
 @group(0) @binding(0) var<uniform> settings: DepthOfField;
 @group(0) @binding(1) var source: texture_2d<f32>;
@@ -39,10 +39,9 @@ fn downsample(
         sum += vec4(colors[i], 1.0) * saturate(1.5 - abs(blurs[i] - nearest) / max(abs(nearest), 1.0));
     }
     if all(texel < vec2<i32>(textureDimensions(half_image))) {
-        let kept = sum.rgb / sum.a;
         // Something brighter than what is behind it would gain light by not being averaged with it.
         let average = (colors[0] + colors[1] + colors[2] + colors[3]) / 4.0;
-        textureStore(half_image, texel, vec4(select(kept, average, luminance(kept) > luminance(average)), nearest));
+        textureStore(half_image, texel, vec4(min(sum.rgb / sum.a, average), nearest));
     }
 
     radii[index] = nearest;

@@ -27,9 +27,10 @@ const MIN_BRIGHTNESS: f32 = 1e-4;
 const LIGHT_CONTRAST: vec2<f32> = vec2(4.0, 8.0);
 /// It is this bright too, where 1 is about white, as an edge between black and white isn't a light.
 const LIGHT_BRIGHTNESS: vec2<f32> = vec2(4.0, 8.0);
-/// It was there before if the history has this share of how much it stands out. A speck that was there for
-/// one frame leaves much less, as bright colors count little in the average. A light that moves
-/// leaves less than all of it, as the history is less sharp.
+/// It was there before if the history stands out from the darkest around by this share of how much it
+/// stands out now. A speck that was there for one frame leaves much less, as bright colors count
+/// little in the average. A light that moves leaves less than all of it, as the history is less
+/// sharp.
 const LASTING_SHARE: vec2<f32> = vec2(0.02, 0.08);
 /// The most that a light is brightened to match how bright it was.
 const MAX_GAIN: f32 = 2.0;
@@ -137,6 +138,7 @@ fn temporal_filter(@builtin(global_invocation_id) id: vec3<u32>) {
                 brightest_before = max(brightest_before, luminance(s.rgb));
             }
         }
+        // Not from the average around, which has some of the light itself.
         let share = max(brightest_before - low.a, 0.0) / (high.a - low.a);
         let is_lasting = smoothstep(LASTING_SHARE.x, LASTING_SHARE.y, share);
         let gain = min(average.a / max(brightness, MIN_BRIGHTNESS), MAX_GAIN);

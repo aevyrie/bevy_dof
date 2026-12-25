@@ -208,6 +208,10 @@ mod tests {
                 },
             ] {
                 let Some(u) = uniform(settings) else {
+                    assert_ne!(
+                        settings.max_blur, good.max_blur,
+                        "{settings:?} draws nothing"
+                    );
                     continue;
                 };
                 for value in [
@@ -226,6 +230,47 @@ mod tests {
                 assert!(u.focal_distance > 0.0 && u.max_depth > 0.0 && u.blur_scale >= 0.0);
             }
         }
+    }
+
+    #[test]
+    fn blur_is_that_of_a_thin_lens() {
+        let (focus, distance, f_stops, sensor_height, fov) = (4.0, 9.0, 1.4, 0.024, 0.5);
+        let settings = DepthOfField {
+            focal_distance: focus,
+            aperture_f_stops: f_stops,
+            sensor_height,
+            ..default()
+        };
+        let projection = Projection::from(PerspectiveProjection { fov, ..default() });
+        let u = DepthOfFieldUniform::new(&settings, &projection, VIEWPORT).unwrap();
+
+        // The field of view is that of the lens when focused at infinity.
+        let focal_length = 0.5 * sensor_height / ops::tan(0.5 * fov);
+        let on_sensor = focal_length / f_stops * focal_length / (focus - focal_length)
+            * (distance - focus)
+            / distance;
+        // The radius in the half size image, as `blur_radius` in `utils.wesl` has it.
+        let expected = on_sensor / sensor_height * 720.0 / 4.0;
+        let radius = u.blur_scale * (distance - focus) * focus / distance;
+        assert!((radius / expected - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn orthographic_blur_is_as_documented() {
+        let settings = DepthOfField {
+            aperture_f_stops: 2.0,
+            // Half the view's height.
+            sensor_height: 3.0,
+            ..default()
+        };
+        let projection = Projection::from(OrthographicProjection {
+            area: Rect::new(-4.0, -3.0, 4.0, 3.0),
+            ..OrthographicProjection::default_3d()
+        });
+        let u = DepthOfFieldUniform::new(&settings, &projection, VIEWPORT).unwrap();
+        // 2 units from the focus, the blur is 1 of the view's 6 units wide.
+        let radius = u.blur_scale * 2.0;
+        assert!((radius - 720.0 / 6.0 / 4.0).abs() < 1e-3);
     }
 
     #[test]

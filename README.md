@@ -63,9 +63,9 @@ which always has six blades, and is compared with a ground truth that has them t
 
 | Scene | This crate | Worst tenth | Bevy (bokeh) | Worst tenth |
 |---|---|---|---|---|
-| `portrait` | 3.8 | 10.0 | 7.8 | 22.3 |
-| `portrait`, with TAA | 5.6 | 12.0 | 8.1 | 21.1 |
-| `night` | 6.5 | 20.3 | 12.0 | 37.4 |
+| `portrait` | 3.7 | 9.9 | 7.8 | 22.3 |
+| `portrait`, with TAA | 4.7 | 11.4 | 8.1 | 21.1 |
+| `night` | 6.2 | 19.3 | 11.6 | 36.3 |
 
 These were rendered with a software Vulkan driver (llvmpipe), whose timings say nothing about a GPU's.
 
@@ -92,7 +92,7 @@ cargo run --release --example depth_of_field
 Up and down move the focus, left and right change the f-number, and Space changes the shape of the aperture.
 
 `dof_eval` compares this crate, Bevy's own and the ground truth. Its scenes and settings are listed in
-`examples/dof_eval/main.rs`. Without `DOF_OUT` it opens a window, where Space switches between implementations. To compare
+`examples/dof_eval/main.rs`. Without `DOF_OUT` or `DOF_TIMING` it opens a window, where Space switches between implementations. To compare
 images (Python needs numpy and pillow):
 
 ```
@@ -105,8 +105,9 @@ python3 report/compare.py out/truth.hdr16 out/new.hdr16 --png out/new.png
 python3 report/compare.py out/truth_old.hdr16 out/old.hdr16 --png out/old.png
 ```
 
-For the other rows of the table, add `DOF_TAA=1` or `DOF_SCENE=night` to all four. The `courtyard` and `courtyard_night` scenes, flight helmets in Sponza, need their models downloaded first,
-with `python3 report/fetch_assets.py`, which says what their licenses are.
+Images are saved in `out/`. For the other rows of the table, add `DOF_TAA=1` or `DOF_SCENE=night` to all four renders.
+The `courtyard` and `courtyard_night` scenes, flight helmets in Sponza, need their models downloaded first, with
+`python3 report/fetch_assets.py`, which says where they are from.
 
 To log the GPU time of each, by day and by night:
 
