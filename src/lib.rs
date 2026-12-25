@@ -1,4 +1,4 @@
-//! Depth of field for Bevy, as a standalone plugin: a half resolution gather that keeps what is
+//! Depth of field for Bevy, as a standalone plugin: a low resolution gather that keeps what is
 //! nearer than the focus apart from the rest, as current game engines do.
 //!
 //! Add [`DepthOfFieldPlugin`] to the app, and the [`DepthOfField`] component to a camera, instead
@@ -8,15 +8,15 @@
 //! Warfare" (SIGGRAPH 2014), and Abadie, "A Life of a Bokeh" (SIGGRAPH 2018). Its passes, each in
 //! the shader of the same name:
 //!
-//! 1. `downsample` shrinks the image to half size with each pixel's blur radius, and finds the
+//! 1. `downsample` shrinks the image with each pixel's blur radius, and finds the
 //!    largest radii in each tile.
 //! 2. `dilate` finds the largest radii that reach each tile from the tiles around it.
 //! 3. `temporal_filter` averages the image over the last frames, if there are motion vectors.
 //! 4. `find_lights` takes small bright things out of the image.
 //! 5. `gather` blurs the image into a background and a foreground layer.
 //! 6. `smooth_layers` averages out the gather's noise.
-//! 7. `draw_lights` adds the small bright things to the layers, each as an image of the aperture.
-//! 8. `composite` puts the layers together at full size, with what is in focus.
+//! 7. `composite` puts the layers together at full size, with what is in focus.
+//! 8. `draw_lights` adds the small bright things, each as an image of the aperture.
 
 mod node;
 mod pipeline;
@@ -125,8 +125,8 @@ pub struct DepthOfField {
     /// Bevy's `max_circle_of_confusion_diameter` is a diameter in pixels: twice this, times the
     /// width.
     pub max_blur: f32,
-    /// Samples per pixel for each of the background and the foreground, at half resolution. 32 by
-    /// default, and 256 at most. More has less noise. 0 turns the effect off.
+    /// Samples per pixel of the image that is blurred, for each of the background and the foreground.
+    /// 32 by default, and 256 at most. More has less noise. 0 turns the effect off.
     pub samples: u32,
     /// Sides of the aperture, which out of focus lights take the shape of. 0 by default. Anything under
     /// 3 is a circle.
@@ -141,7 +141,7 @@ pub struct DepthOfField {
     ///
     /// It is set back to false at the start of the next frame.
     pub reset: bool,
-    /// The size of the image that is blurred. Half by default.
+    /// The size of the image that is blurred. A quarter of the view's width and height by default.
     pub resolution: DepthOfFieldResolution,
 }
 
@@ -149,10 +149,10 @@ pub struct DepthOfField {
 #[derive(Reflect, Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[reflect(Default, Clone, Debug, PartialEq)]
 pub enum DepthOfFieldResolution {
-    /// Half its width and height.
-    #[default]
+    /// Half its width and height. Takes about 1.6 times as long, for finer detail in slight blurs.
     Half,
-    /// A quarter of its width and height. Much faster, and softer.
+    /// A quarter of its width and height.
+    #[default]
     Quarter,
 }
 
@@ -182,7 +182,7 @@ impl Default for DepthOfField {
             roundness: 0.0,
             rotation: 0.0,
             reset: false,
-            resolution: DepthOfFieldResolution::Half,
+            resolution: DepthOfFieldResolution::default(),
         }
     }
 }
@@ -198,7 +198,7 @@ impl Plugin for DepthOfFieldPlugin {
         embedded_asset!(app, "draw_lights.wesl");
         embedded_asset!(app, "find_lights.wesl");
         embedded_asset!(app, "gather.wesl");
-        embedded_asset!(app, "quarter.wesl");
+        embedded_asset!(app, "coarse.wesl");
         embedded_asset!(app, "smooth_layers.wesl");
         embedded_asset!(app, "temporal_filter.wesl");
         app.add_plugins((

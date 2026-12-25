@@ -66,10 +66,10 @@ impl Config {
                 rotation: setting::<f32>("DOF_ROTATION", 0.0).to_radians(),
                 samples: setting("DOF_SAMPLES", defaults.samples),
                 max_blur: setting("DOF_MAX_BLUR", defaults.max_blur),
-                resolution: if flag("DOF_QUARTER") {
-                    DepthOfFieldResolution::Quarter
-                } else {
+                resolution: if flag("DOF_HALF") {
                     DepthOfFieldResolution::Half
+                } else {
+                    DepthOfFieldResolution::Quarter
                 },
                 ..defaults
             },

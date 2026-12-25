@@ -1,7 +1,7 @@
-//! Blurs the half size image into two layers, with what is nearer than the focus apart from the rest.
+//! Blurs the small image into two layers, with what is nearer than the focus apart from the rest.
 //!
-//! This runs twice. The first, `QUARTER`, is of the quarter size image, at that size. The second is of
-//! the half size image, and only does what is blurred too little to use the first instead.
+//! This runs twice. The first, `COARSE`, is of the coarse image, at that size. The second is of
+//! the small image, and only does what is blurred too little to use the first instead.
 
 import bevy_core_pipeline::fullscreen_vertex_shader::FullscreenVertexOutput;
 import bevy_pbr::render::utils::interleaved_gradient_noise;
@@ -13,24 +13,24 @@ import package::utils::{
 };
 
 @group(0) @binding(0) var<uniform> settings: DepthOfField;
-/// The half size image, or the quarter size one. The radii of both are in half size pixels.
+/// The small image, or the coarse one. The radii of both are in small pixels.
 @group(0) @binding(1) var image: texture_2d<f32>;
 @group(0) @binding(2) var dilated_tiles: texture_2d<f32>;
-@if(!QUARTER)
-@group(0) @binding(3) var quarter_background: texture_2d<f32>;
-@if(!QUARTER)
-@group(0) @binding(4) var quarter_foreground: texture_2d<f32>;
-@if(!QUARTER)
-@group(0) @binding(5) var quarter_guess: texture_2d<f32>;
-@if(!QUARTER)
+@if(!COARSE)
+@group(0) @binding(3) var coarse_background: texture_2d<f32>;
+@if(!COARSE)
+@group(0) @binding(4) var coarse_foreground: texture_2d<f32>;
+@if(!COARSE)
+@group(0) @binding(5) var coarse_guess: texture_2d<f32>;
+@if(!COARSE)
 @group(0) @binding(6) var linear_sampler: sampler;
 
-/// Half size pixels in each pixel of this pass, to each side.
-@if(QUARTER)
+/// Small pixels in each pixel of this pass, to each side.
+@if(COARSE)
 const SCALE: f32 = 2.0;
 @else
 const SCALE: f32 = 1.0;
-/// What is blurred by at least this radius is from the quarter size pass.
+/// What is blurred by at least this radius is from the coarse pass.
 const COARSE_RADIUS: f32 = 6.0;
 
 /// The same every frame, as not every camera has temporal antialiasing to average it out.
@@ -38,7 +38,7 @@ fn noise(pixel: vec2<f32>) -> f32 {
     return interleaved_gradient_noise(pixel, 0u);
 }
 
-/// The image at a position in half size pixels, or its nearest pixel inside.
+/// The image at a position in small pixels, or its nearest pixel inside.
 fn image_at(position: vec2<f32>) -> vec4<f32> {
     let size = vec2<i32>(textureDimensions(image));
     return textureLoad(image, clamp(vec2<i32>(floor(position / SCALE)), vec2(0), size - 1), 0);
@@ -155,7 +155,7 @@ fn guessed_share(nearer: f32, radius: f32, largest_foreground: f32) -> f32 {
     return smoothstep(0.0, 0.4, covered);
 }
 
-struct QuarterLayers {
+struct CoarseLayers {
     /// As in `Layers`, but not behind the foreground, and with 0 in alpha where there is none.
     @location(0) background: vec4<f32>,
     @location(1) foreground: vec4<f32>,
@@ -164,9 +164,9 @@ struct QuarterLayers {
     @location(2) guess: vec4<f32>,
 }
 
-@if(QUARTER)
+@if(COARSE)
 @fragment
-fn gather(in: FullscreenVertexOutput) -> QuarterLayers {
+fn gather(in: FullscreenVertexOutput) -> CoarseLayers {
     let pixel = vec2<i32>(in.position.xy);
     let position = in.position.xy * SCALE;
     let center = textureLoad(image, pixel, 0);
@@ -176,7 +176,7 @@ fn gather(in: FullscreenVertexOutput) -> QuarterLayers {
     let turn = noise(in.position.xy) * PI_2;
     let jitter = noise(in.position.yx + 37.0);
 
-    var out: QuarterLayers;
+    var out: CoarseLayers;
     if center.a > 3.0 {
         out.background = vec4(gather_background(position, center, turn, jitter), center.a);
     }
@@ -193,7 +193,7 @@ fn gather(in: FullscreenVertexOutput) -> QuarterLayers {
     return out;
 }
 
-@if(!QUARTER)
+@if(!COARSE)
 @fragment
 fn gather(in: FullscreenVertexOutput) -> Layers {
     let pixel = vec2<i32>(in.position.xy);
@@ -202,7 +202,7 @@ fn gather(in: FullscreenVertexOutput) -> Layers {
     let turn = noise(in.position.xy) * PI_2;
     // Unrelated to the turn.
     let jitter = noise(in.position.yx + 37.0);
-    let quarter_uv = in.position.xy / (vec2<f32>(textureDimensions(quarter_background)) * 2.0);
+    let coarse_uv = in.position.xy / (vec2<f32>(textureDimensions(coarse_background)) * 2.0);
 
     var out: Layers;
     out.background = vec4(center.rgb, max(center.a, 0.0));
@@ -211,8 +211,8 @@ fn gather(in: FullscreenVertexOutput) -> Layers {
         var nearer: f32;
         var guess: vec4<f32>;
         if is_coarse {
-            out.foreground = textureSampleLevel(quarter_foreground, linear_sampler, quarter_uv, 0.0);
-            guess = textureSampleLevel(quarter_guess, linear_sampler, quarter_uv, 0.0);
+            out.foreground = textureSampleLevel(coarse_foreground, linear_sampler, coarse_uv, 0.0);
+            guess = textureSampleLevel(coarse_guess, linear_sampler, coarse_uv, 0.0);
             nearer = guess.a;
         } else {
             let foreground = gather_foreground(in.position.xy, largest_foreground, turn, jitter);
@@ -235,11 +235,11 @@ fn gather(in: FullscreenVertexOutput) -> Layers {
     if out.guessed < 1.0 {
         var color = center.rgb;
         if center.a > 0.5 * layers_start(settings) {
-            // The quarter size pass can't be used at an edge between things blurred differently.
-            let radii = textureGather(3, quarter_background, linear_sampler, quarter_uv);
+            // The coarse pass can't be used at an edge between things blurred differently.
+            let radii = textureGather(3, coarse_background, linear_sampler, coarse_uv);
             let alike = abs(radii - center.a) < vec4(center.a * 0.15 + 0.5);
             if center.a >= COARSE_RADIUS && all(alike) {
-                color = textureSampleLevel(quarter_background, linear_sampler, quarter_uv, 0.0).rgb;
+                color = textureSampleLevel(coarse_background, linear_sampler, coarse_uv, 0.0).rgb;
             } else {
                 color = gather_background(in.position.xy, center, turn, jitter);
             }

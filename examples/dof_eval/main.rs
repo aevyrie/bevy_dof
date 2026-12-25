@@ -21,6 +21,7 @@
 //!   `DOF_DOLLY=1`: it moves toward it, and the focus follows.
 //! - `DOF_TAA=1`: temporal antialiasing. The ground truth is antialiased by the average instead.
 //!   `DOF_MSAA=1`: 4x MSAA, but not in the courtyard.
+//! - `DOF_HALF=1`: this crate blurs a half size image instead of a quarter size one.
 //! - `DOF_FSTOP`, `DOF_FOCUS`, `DOF_BLADES`, `DOF_ROTATION` (in degrees), `DOF_SAMPLES`,
 //!   `DOF_MAX_BLUR`: settings. The f-number is 1.4 by default, and the focus 4 m, or 2.6 m in the
 //!   courtyard. The ground truth has no largest blur, so it can't be compared where that is reached.

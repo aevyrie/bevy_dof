@@ -2,7 +2,7 @@
 
 **Work in progress.** Checked against a ground truth, but not yet timed on a GPU.
 
-A standalone Bevy plugin for depth of field, built the way current game engines do it: a gather at half resolution that
+A standalone Bevy plugin for depth of field, built the way current game engines do it: a gather at low resolution that
 keeps what is nearer than the focus apart from the rest. It follows Jimenez, *Next Generation Post Processing in Call of
 Duty: Advanced Warfare* (SIGGRAPH 2014), and Abadie, *A Life of a Bokeh* (SIGGRAPH 2018). Next to Bevy's own depth of
 field:
@@ -50,6 +50,9 @@ This is instead of Bevy's own `DepthOfField`; don't use both on one camera. The 
 height give the same amount of blur in both, up to the largest blur of each. When the camera cuts to another view, set
 `reset` for that frame.
 
+The image is blurred at a quarter of its width and height. For finer detail in slight blurs, set `resolution` to
+`DepthOfFieldResolution::Half`, which takes about 1.6 times as long.
+
 It runs before temporal antialiasing, motion blur and bloom. Temporal antialiasing makes small bright things flicker as
 they move, and blurring them afterward would make whole discs flicker. With motion vectors and without MSAA, this
 averages the image over the last frames itself. Lights that last are left out of that average, which would smear them.
@@ -57,21 +60,21 @@ averages the image over the last frames itself. Lights that last are left out of
 ## Results
 
 The ground truth is the average of 256 views from points across the lens (2048 for `night`), each a full render. Errors
-are the root mean square difference of the tonemapped images, on a scale of 0 to 255, at 1280x720 with 48 samples. The
+are the root mean square difference of the tonemapped images, on a scale of 0 to 255, at 1280x720 with the default settings. The
 worst tenth is over the tenth of the image's 16x16 blocks with the most error. The aperture is round, but for Bevy's,
 which always has six blades, and is compared with a ground truth that has them too.
 
-| Scene | This crate | Worst tenth | Bevy (bokeh) | Worst tenth |
-|---|---|---|---|---|
-| `portrait` | 3.7 | 9.9 | 7.8 | 22.3 |
-| `portrait`, with TAA | 4.7 | 11.4 | 8.1 | 21.1 |
-| `night` | 6.2 | 19.3 | 11.6 | 36.3 |
+| Scene | This crate | Worst tenth | At half size | Worst tenth | Bevy (bokeh) | Worst tenth |
+|---|---|---|---|---|---|---|
+| `portrait` | 6.1 | 13.5 | 3.9 | 10.7 | 7.8 | 22.3 |
+| `portrait`, with TAA | 6.4 | 13.4 | 4.9 | 12.1 | 8.1 | 21.1 |
+| `night` | 5.2 | 15.8 | 3.2 | 9.7 | 11.6 | 36.3 |
 
 These were rendered with a software Vulkan driver (llvmpipe), whose timings say nothing about a GPU's.
 
 ## Limitations
 
-- Small bright things are each drawn as an image of the aperture, up to an eighth of the half size image's pixels. Past
+- Small bright things are each drawn as an image of the aperture, up to an eighth of the blurred image's pixels. Past
   that, the rest are sampled like everything else, which is grainy. What many of them cost on a GPU hasn't been
   measured.
 - What a blurred thing in the foreground hides is guessed from what is around it. So that no line shows at its edge, the

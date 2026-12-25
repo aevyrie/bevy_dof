@@ -50,7 +50,7 @@ fn slight_blur(pixel: vec2<i32>, radius: f32) -> vec3<f32> {
     return sum.rgb / sum.a;
 }
 
-/// The background at a position in the half size image, interpolated without the texels that aren't
+/// The background at a position in the small image, interpolated without the texels that aren't
 /// blurred: those are of something in focus.
 fn blurred_background(position: vec2<f32>) -> vec3<f32> {
     let last = vec2<i32>(textureDimensions(background)) - 1;
@@ -76,20 +76,20 @@ fn composite(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
         return vec4(textureLoad(source, vec2<i32>(in.position.xy), 0).rgb, 1.0);
     }
 
-    let half_position = position / f32(settings.scale);
-    let half_uv = half_position / vec2<f32>(textureDimensions(background));
+    let small_position = position / f32(settings.scale);
+    let small_uv = small_position / vec2<f32>(textureDimensions(background));
     // Where all is blurred, the full size image and its depth, by far the most to read, aren't
     // needed.
     let start = layers_start(settings);
     if tile.z >= 2.0 * start && tile.w <= start {
-        return vec4(finite(textureSampleLevel(background, linear_sampler, half_uv, 0.0).rgb), 1.0);
+        return vec4(finite(textureSampleLevel(background, linear_sampler, small_uv, 0.0).rgb), 1.0);
     }
 
     let radius = blur_radius(settings, textureLoad(depth, vec2<i32>(in.position.xy), 0));
-    // How much of the half size background to use: where it is blurred, and where it is guessed.
+    // How much of the small background to use: where it is blurred, and where it is guessed.
     let blurred = max(
         max(smoothstep(start, 2.0 * start, radius), is_foreground_only(settings, radius)),
-        textureSampleLevel(guessed, linear_sampler, half_uv, 0.0).r,
+        textureSampleLevel(guessed, linear_sampler, small_uv, 0.0).r,
     );
     // Most of what is blurred needs nothing from the full size image.
     var color = vec3(0.0);
@@ -97,9 +97,9 @@ fn composite(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
         color = slight_blur(pixel, radius);
     }
     if blurred > 0.0 {
-        color = mix(color, blurred_background(half_position), blurred);
+        color = mix(color, blurred_background(small_position), blurred);
     }
-    let front = textureSampleLevel(foreground, linear_sampler, half_uv, 0.0);
+    let front = textureSampleLevel(foreground, linear_sampler, small_uv, 0.0);
     // Opaque, as in Bevy's: what blurs past an object's edge would be lost where a camera's image is
     // blended over another's.
     return vec4(finite(color * (1.0 - front.a) + front.rgb), 1.0);

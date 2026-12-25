@@ -14,7 +14,7 @@ struct DrawArguments {
     first_instance: u32,
 }
 
-@group(0) @binding(0) var half_image: texture_2d<f32>;
+@group(0) @binding(0) var small_image: texture_2d<f32>;
 @group(0) @binding(1) var image_without_lights: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(2) var<storage, read_write> lights: array<Light>;
 @group(0) @binding(3) var<storage, read_write> draw_arguments: DrawArguments;
@@ -34,7 +34,7 @@ fn light_extent(pixel: vec2<i32>, size: vec2<i32>, center: vec4<f32>, around: ve
     var sum = vec4(0.0);
     for (var i = 0; i < 9; i++) {
         let offset = vec2(i % 3, i / 3) - 1;
-        let s = textureLoad(half_image, clamp(pixel + offset, vec2(0), size - 1), 0);
+        let s = textureLoad(small_image, clamp(pixel + offset, vec2(0), size - 1), 0);
         let alike = saturate(1.5 - abs(s.a - center.a) / abs(center.a));
         let weight = luminance(max(s.rgb - around, vec3(0.0))) * alike;
         let at = vec2<f32>(offset);
@@ -48,12 +48,12 @@ fn light_extent(pixel: vec2<i32>, size: vec2<i32>, center: vec4<f32>, around: ve
 
 @compute @workgroup_size(constants::TILE_SIZE, constants::TILE_SIZE, 1)
 fn find_lights(@builtin(global_invocation_id) id: vec3<u32>) {
-    let size = vec2<i32>(textureDimensions(half_image));
+    let size = vec2<i32>(textureDimensions(small_image));
     let pixel = vec2<i32>(id.xy);
     if any(pixel >= size) {
         return;
     }
-    let center = textureLoad(half_image, pixel, 0);
+    let center = textureLoad(small_image, pixel, 0);
     var kept = center.rgb;
     let large_enough = smoothstep(DRAWN_RADII.x, DRAWN_RADII.y, abs(center.a) * f32(settings.scale));
     if large_enough > 0.0 {
@@ -66,7 +66,7 @@ fn find_lights(@builtin(global_invocation_id) id: vec3<u32>) {
         for (var i = 0; i < 8; i++) {
             let angle = f32(i) * PI / 4.0;
             let offset = vec2<i32>(round(vec2(cos(angle), sin(angle)) * apart));
-            let s = textureLoad(half_image, clamp(pixel + offset, vec2(0), size - 1), 0);
+            let s = textureLoad(small_image, clamp(pixel + offset, vec2(0), size - 1), 0);
             let alike = saturate(1.5 - abs(s.a - center.a) / abs(center.a)) + 0.05;
             let bright = luminance(s.rgb);
             sum += vec4(s.rgb, 1.0) * alike / (1.0 + bright * bright);

@@ -31,11 +31,11 @@ pub struct DepthOfFieldUniform {
     /// Where the camera's viewport starts, and its size, in pixels.
     pub(crate) viewport: UVec4,
     focal_distance: f32,
-    /// What a distance from the focus is multiplied by for a blur radius in pixels of the half size
+    /// What a distance from the focus is multiplied by for a blur radius in pixels of the small
     /// image. In a perspective view, that is then multiplied by the focal distance over the distance.
     blur_scale: f32,
     max_depth: f32,
-    /// The largest blur radius, in pixels of the half size image.
+    /// The largest blur radius, in pixels of the small image.
     max_radius: f32,
     samples: u32,
     /// Sides of the aperture. Under 3 is a circle.
@@ -115,8 +115,8 @@ impl DepthOfFieldUniform {
             ),
             viewport: UVec4::new(viewport.min.x, viewport.min.y, size.x, size.y),
             focal_distance,
-            // From a diameter as a fraction of the view's height: half for the radius, and half again
-            // for the half size image.
+            // From a diameter as a fraction of the view's height: half for the radius, in
+            // pixels of the small image.
             blur_scale: blur_scale * size.y as f32 * 0.5 / scale as f32,
             max_depth: clamp(settings.max_depth, f32::EPSILON, FAR),
             max_radius: max_blur * size.x as f32 / scale as f32,
@@ -135,19 +135,19 @@ impl DepthOfFieldUniform {
         })
     }
 
-    /// The size of the half size image, which covers the viewport.
-    pub(crate) fn half_size(&self) -> UVec2 {
+    /// The size of the small image, which covers the viewport.
+    pub(crate) fn small_size(&self) -> UVec2 {
         self.viewport.zw().map(|n| n.div_ceil(self.scale))
     }
 
-    /// The size of the quarter size image, which covers the half size one.
-    pub(crate) fn quarter_size(&self) -> UVec2 {
-        self.half_size().map(|n| n.div_ceil(2))
+    /// The size of the coarse image, which covers the small one.
+    pub(crate) fn coarse_size(&self) -> UVec2 {
+        self.small_size().map(|n| n.div_ceil(2))
     }
 
-    /// The size of the half size image in tiles.
+    /// The size of the small image in tiles.
     pub(crate) fn tile_count(&self) -> UVec2 {
-        self.half_size().map(|n| n.div_ceil(TILE_SIZE))
+        self.small_size().map(|n| n.div_ceil(TILE_SIZE))
     }
 }
 
@@ -256,6 +256,7 @@ mod tests {
             focal_distance: focus,
             aperture_f_stops: f_stops,
             sensor_height,
+            resolution: DepthOfFieldResolution::Half,
             ..default()
         };
         let projection = Projection::from(PerspectiveProjection { fov, ..default() });
@@ -266,7 +267,7 @@ mod tests {
         let on_sensor = focal_length / f_stops * focal_length / (focus - focal_length)
             * (distance - focus)
             / distance;
-        // The radius in the half size image, as `blur_radius` in `utils.wesl` has it.
+        // The radius in the small image, as `blur_radius` in `utils.wesl` has it.
         let expected = on_sensor / sensor_height * 720.0 / 4.0;
         let radius = u.blur_scale * (distance - focus) * focus / distance;
         assert!((radius / expected - 1.0).abs() < 1e-4);
@@ -278,6 +279,7 @@ mod tests {
             aperture_f_stops: 2.0,
             // Half the view's height.
             sensor_height: 3.0,
+            resolution: DepthOfFieldResolution::Half,
             ..default()
         };
         let projection = Projection::from(OrthographicProjection {
@@ -291,6 +293,23 @@ mod tests {
     }
 
     #[test]
+    fn resolutions_blur_alike() {
+        let [half, quarter] = [
+            DepthOfFieldResolution::Half,
+            DepthOfFieldResolution::Quarter,
+        ]
+        .map(|resolution| {
+            uniform(DepthOfField {
+                resolution,
+                ..default()
+            })
+            .unwrap()
+        });
+        assert_eq!(half.blur_scale, quarter.blur_scale * 2.0);
+        assert_eq!(half.max_radius, quarter.max_radius * 2.0);
+    }
+
+    #[test]
     fn costly_settings_are_limited() {
         let u = uniform(DepthOfField {
             max_blur: 100.0,
@@ -299,7 +318,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(u.samples, MAX_SAMPLES);
-        assert_eq!(u.max_radius, MAX_BLUR * 1280.0 * 0.5);
+        assert_eq!(u.max_radius, MAX_BLUR * 1280.0 / u.scale as f32);
     }
 
     #[test]
@@ -343,9 +362,18 @@ mod tests {
     }
 
     #[test]
-    fn half_size_covers_odd_viewports() {
+    fn small_size_covers_odd_viewports() {
         let viewport = URect::new(0, 0, 1281, 1);
-        let u = DepthOfFieldUniform::new(&default(), &Projection::default(), viewport).unwrap();
-        assert_eq!(u.half_size(), UVec2::new(641, 1));
+        for (resolution, width) in [
+            (DepthOfFieldResolution::Half, 641),
+            (DepthOfFieldResolution::Quarter, 321),
+        ] {
+            let settings = DepthOfField {
+                resolution,
+                ..default()
+            };
+            let u = DepthOfFieldUniform::new(&settings, &Projection::default(), viewport).unwrap();
+            assert_eq!(u.small_size(), UVec2::new(width, 1));
+        }
     }
 }

@@ -1,6 +1,9 @@
 //! What the passes of depth of field share.
 //!
-//! A blur radius is in pixels of the half size image, and signed: negative nearer than the focus,
+//! The small image, which is what gets blurred, has a half or a quarter of the view's width and
+//! height.
+//!
+//! A blur radius is in pixels of the small image, and signed: negative nearer than the focus,
 //! positive beyond it. Pixels are relative to the camera's viewport.
 
 import bevy_render::maths::PI;
@@ -23,7 +26,7 @@ struct DepthOfField {
     scale: u32,
 }
 
-/// Pixels of the half size image along each side of a tile.
+/// Pixels of the small image along each side of a tile.
 const TILE_SIZE: i32 = i32(constants::TILE_SIZE);
 /// Points at multiples of this angle are spread evenly around a spiral.
 const GOLDEN_ANGLE: f32 = 2.39996323;
