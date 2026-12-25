@@ -141,6 +141,19 @@ pub struct DepthOfField {
     ///
     /// It is set back to false at the start of the next frame.
     pub reset: bool,
+    /// The size of the image that is blurred. Half by default.
+    pub resolution: DepthOfFieldResolution,
+}
+
+/// The size of the image that [`DepthOfField`] blurs, next to the camera's.
+#[derive(Reflect, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[reflect(Default, Clone, Debug, PartialEq)]
+pub enum DepthOfFieldResolution {
+    /// Half its width and height.
+    #[default]
+    Half,
+    /// A quarter of its width and height. Much faster, and softer.
+    Quarter,
 }
 
 impl DepthOfField {
@@ -169,6 +182,7 @@ impl Default for DepthOfField {
             roundness: 0.0,
             rotation: 0.0,
             reset: false,
+            resolution: DepthOfFieldResolution::Half,
         }
     }
 }

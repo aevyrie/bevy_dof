@@ -2,7 +2,7 @@
 
 use crate::SENSOR_HEIGHT;
 use bevy::prelude::*;
-use bevy_dof::DepthOfField;
+use bevy_dof::{DepthOfField, DepthOfFieldResolution};
 use std::{str::FromStr, sync::LazyLock};
 
 /// See the example's own documentation.
@@ -66,6 +66,11 @@ impl Config {
                 rotation: setting::<f32>("DOF_ROTATION", 0.0).to_radians(),
                 samples: setting("DOF_SAMPLES", defaults.samples),
                 max_blur: setting("DOF_MAX_BLUR", defaults.max_blur),
+                resolution: if flag("DOF_QUARTER") {
+                    DepthOfFieldResolution::Quarter
+                } else {
+                    DepthOfFieldResolution::Half
+                },
                 ..defaults
             },
         };

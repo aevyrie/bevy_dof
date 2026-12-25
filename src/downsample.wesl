@@ -13,6 +13,7 @@ import package::utils::{DepthOfField, TILE_SIZE, blur_radius, finite, full_size_
 /// The largest blur radii of the foreground (x) and the background (y), both positive, and the
 /// smallest, signed (z).
 @group(0) @binding(4) var tiles: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(7) var linear_sampler: sampler;
 @if(MOTION_VECTORS)
 @group(0) @binding(5) var motion_vectors: texture_2d<f32>;
 /// The motion of the nearest of the pixels in each texel, packed into half the bytes of a color.
@@ -34,8 +35,19 @@ fn downsample(
     var nearest_depth = -1.0;
     var nearest_pixel = vec2(0);
     for (var i = 0; i < 4; i++) {
-        let pixel = full_size_pixel(settings, texel * 2 + vec2(i & 1, i >> 1));
-        colors[i] = finite(textureLoad(source, pixel, 0).rgb);
+        let corner = vec2(i & 1, i >> 1);
+        var pixel = full_size_pixel(settings, texel * 2 + corner);
+        if settings.scale == 4u {
+            // Each of the four is a block of two by two pixels, with the depth of one, not in line
+            // with the others'.
+            let block = texel * 4 + corner * 2;
+            pixel = full_size_pixel(settings, block + vec2(corner.y, 1 - corner.x));
+            let middle = vec2<f32>(min(block + 1, vec2<i32>(settings.viewport.zw) - 1) + vec2<i32>(settings.viewport.xy));
+            let uv = middle / vec2<f32>(textureDimensions(source));
+            colors[i] = finite(textureSampleLevel(source, linear_sampler, uv, 0.0).rgb);
+        } else {
+            colors[i] = finite(textureLoad(source, pixel, 0).rgb);
+        }
         let d = textureLoad(depth, pixel, 0);
         blurs[i] = blur_radius(settings, d);
         if d > nearest_depth {

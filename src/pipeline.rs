@@ -148,7 +148,7 @@ pub(crate) fn init_pipelines(
             (
                 settings(),
                 // The view's image
-                image(),
+                sampled_image(),
                 depth(multisampled),
                 // Half size image (write)
                 written_image(),
@@ -157,6 +157,10 @@ pub(crate) fn init_pipelines(
             ),
         )
         .to_vec();
+        entries.extend_from_slice(&BindGroupLayoutEntries::with_indices(
+            ShaderStages::COMPUTE,
+            ((7, linear_sampler()),),
+        ));
         if kind == DownsampleKind::WithMotion {
             defs.push("MOTION_VECTORS".into());
             entries.extend_from_slice(&BindGroupLayoutEntries::with_indices(

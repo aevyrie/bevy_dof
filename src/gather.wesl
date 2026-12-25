@@ -8,8 +8,8 @@ import bevy_pbr::render::utils::interleaved_gradient_noise;
 import bevy_render::maths::PI_2;
 import package::layers::Layers;
 import package::utils::{
-    DepthOfField, FOREGROUND_START, GOLDEN_ANGLE, SMOOTHED_RADII, TILE_SIZE, aperture_edge,
-    disc_coverage, in_foreground, is_foreground_only,
+    DepthOfField, GOLDEN_ANGLE, SMOOTHED_RADII, TILE_SIZE, aperture_edge,
+    disc_coverage, in_foreground, is_foreground_only, layers_start,
 };
 
 @group(0) @binding(0) var<uniform> settings: DepthOfField;
@@ -111,7 +111,7 @@ fn gather_background(position: vec2<f32>, center: vec4<f32>, turn: f32, jitter: 
         // spreads here only as wide as this pixel's blur does.
         let radius = min(max(s.a, 0.0), center.a);
         let weight = disc_coverage(radius, point.along * center.a) / max(radius * radius, 0.5);
-        sum += vec4(s.rgb, 1.0) * weight * point.share * (1.0 - in_foreground(s.a));
+        sum += vec4(s.rgb, 1.0) * weight * point.share * (1.0 - in_foreground(settings, s.a));
     }
     return sum.rgb / sum.a;
 }
@@ -132,7 +132,7 @@ fn gather_foreground(position: vec2<f32>, largest: f32, turn: f32, jitter: f32) 
         let point = aperture_point(i, samples, turn, jitter);
         let s = image_at(position + point.offset * reach);
         let radius = max(-s.a, 0.5);
-        let reaches = disc_coverage(radius, point.along * reach) * in_foreground(s.a);
+        let reaches = disc_coverage(radius, point.along * reach) * in_foreground(settings, s.a);
         // Its light is spread over its disc, and this point stands for a part of the kernel's.
         let spread = reach * reach / (radius * radius * f32(samples));
         let light = vec4(s.rgb, 1.0) * reaches * point.share * spread;
@@ -180,7 +180,7 @@ fn gather(in: FullscreenVertexOutput) -> QuarterLayers {
     if center.a > 3.0 {
         out.background = vec4(gather_background(position, center, turn, jitter), center.a);
     }
-    if largest_foreground > FOREGROUND_START {
+    if largest_foreground > layers_start(settings) {
         let foreground = gather_foreground(position, largest_foreground, turn, jitter);
         out.foreground = foreground.nearer + foreground.farther;
         let outside = guessed_share(foreground.nearer.a, center.a, largest_foreground);
@@ -206,7 +206,7 @@ fn gather(in: FullscreenVertexOutput) -> Layers {
 
     var out: Layers;
     out.background = vec4(center.rgb, max(center.a, 0.0));
-    if largest_foreground > FOREGROUND_START {
+    if largest_foreground > layers_start(settings) {
         let is_coarse = largest_foreground >= COARSE_RADIUS;
         var nearer: f32;
         var guess: vec4<f32>;
@@ -222,7 +222,7 @@ fn gather(in: FullscreenVertexOutput) -> Layers {
 
         // Covered by something nearer than what this pixel shows, or showing the foreground itself.
         let outside = guessed_share(nearer, center.a, largest_foreground);
-        out.guessed = max(outside, is_foreground_only(center.a));
+        out.guessed = max(outside, is_foreground_only(settings, center.a));
         if out.guessed > 0.0 {
             if !is_coarse {
                 let nearness = max(mix(-center.a, largest_foreground, outside), 1.0);
@@ -234,7 +234,7 @@ fn gather(in: FullscreenVertexOutput) -> Layers {
     }
     if out.guessed < 1.0 {
         var color = center.rgb;
-        if center.a > 0.5 {
+        if center.a > 0.5 * layers_start(settings) {
             // The quarter size pass can't be used at an edge between things blurred differently.
             let radii = textureGather(3, quarter_background, linear_sampler, quarter_uv);
             let alike = abs(radii - center.a) < vec4(center.a * 0.15 + 0.5);

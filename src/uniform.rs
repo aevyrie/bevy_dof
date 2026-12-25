@@ -10,7 +10,7 @@ use bevy::{
 use core::f32::consts::PI;
 
 use crate::{
-    DepthOfField,
+    DepthOfField, DepthOfFieldResolution,
     pipeline::CompositePipelineId,
     resources::{DepthOfFieldHistory, DepthOfFieldLights, DepthOfFieldTextures, TILE_SIZE},
 };
@@ -50,6 +50,8 @@ pub struct DepthOfFieldUniform {
     aperture_reach: f32,
     /// Whether to forget the last frames.
     reset: u32,
+    /// Pixels of the full size image in each pixel of the shrunk one, to each side.
+    scale: u32,
 }
 
 /// Like [`f32::clamp`], but NaN becomes `low`.
@@ -71,6 +73,10 @@ impl DepthOfFieldUniform {
             return None;
         }
 
+        let scale = match settings.resolution {
+            DepthOfFieldResolution::Half => 2,
+            DepthOfFieldResolution::Quarter => 4,
+        };
         let focal_distance = clamp(settings.focal_distance, f32::EPSILON, FAR);
         // The height of the view at the focal distance.
         let view_height = match projection {
@@ -111,9 +117,9 @@ impl DepthOfFieldUniform {
             focal_distance,
             // From a diameter as a fraction of the view's height: half for the radius, and half again
             // for the half size image.
-            blur_scale: blur_scale * size.y as f32 * 0.25,
+            blur_scale: blur_scale * size.y as f32 * 0.5 / scale as f32,
             max_depth: clamp(settings.max_depth, f32::EPSILON, FAR),
-            max_radius: max_blur * size.x as f32 * 0.5,
+            max_radius: max_blur * size.x as f32 / scale as f32,
             samples,
             blades: settings.blades,
             roundness,
@@ -125,12 +131,13 @@ impl DepthOfFieldUniform {
             aperture_apothem,
             aperture_reach,
             reset: settings.reset as u32,
+            scale,
         })
     }
 
     /// The size of the half size image, which covers the viewport.
     pub(crate) fn half_size(&self) -> UVec2 {
-        self.viewport.zw().map(|n| n.div_ceil(2))
+        self.viewport.zw().map(|n| n.div_ceil(self.scale))
     }
 
     /// The size of the quarter size image, which covers the half size one.

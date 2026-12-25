@@ -50,7 +50,7 @@ fn draw_light(in: LightVertex) -> Layers {
         // Cut off by what is in front of it, but for blurred things in the foreground, which are
         // drawn over the whole background.
         let own = textureLoad(half_image, vec2<i32>(in.position.xy), 0).a;
-        reach = mix(clamp(own, 0.0, radius), radius, in_foreground(own));
+        reach = mix(clamp(own, 0.0, radius), radius, in_foreground(settings, own));
     }
     let inside = disc_coverage(reach * edge, distance) * saturate(reach);
     let color = vec4(light.color * inside / (PI * radius * radius), 0.0);
