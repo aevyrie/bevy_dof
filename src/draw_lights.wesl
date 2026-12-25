@@ -3,7 +3,7 @@
 
 import bevy_render::maths::PI;
 import bevy_render::view::uv_to_ndc;
-import package::utils::{DepthOfField, aperture_edge, blur_radius, in_foreground};
+import package::utils::{DepthOfField, aperture_edge, blur_radius, in_background, in_foreground};
 import package::light::Light;
 
 @group(0) @binding(0) var<uniform> settings: DepthOfField;
@@ -59,10 +59,13 @@ fn draw_light(in: LightVertex) -> @location(0) vec4<f32> {
         // Cut off by what is in front of it. Blurred things in the foreground cover it by how much
         // of the pixel they cover.
         let own = blur_radius(settings, textureLoad(depth, vec2<i32>(in.position.xy), 0));
-        reach = mix(clamp(own * scale, 0.0, radius), radius, in_foreground(settings, own));
+        let hidden = in_foreground(settings, own);
+        reach = mix(clamp(own * scale, 0.0, radius), radius, hidden);
         let position = in.position.xy - vec2<f32>(settings.viewport.xy);
         let uv = position / (scale * vec2<f32>(textureDimensions(foreground)));
         visible = 1.0 - textureSampleLevel(foreground, linear_sampler, uv, 0.0).a;
+        // What is less blurred has the light already, from the slight blur of `composite`.
+        visible *= max(in_background(settings, own), hidden);
     }
     // As wide an edge as the light itself, which is what blurring it would give.
     let coverage = saturate((reach * edge - distance) / (light.width * scale) + 0.5);

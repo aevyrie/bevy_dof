@@ -4,7 +4,7 @@
 import bevy_core_pipeline::fullscreen_vertex_shader::FullscreenVertexOutput;
 import package::utils::{
     DepthOfField, TILE_SIZE, blur_radius, disc_coverage, finite, full_size_pixel,
-    is_foreground_only, layers_start,
+    in_background, is_foreground_only, layers_start,
 };
 
 @group(0) @binding(0) var<uniform> settings: DepthOfField;
@@ -88,7 +88,7 @@ fn composite(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     let radius = blur_radius(settings, textureLoad(depth, vec2<i32>(in.position.xy), 0));
     // How much of the small background to use: where it is blurred, and where it is guessed.
     let blurred = max(
-        max(smoothstep(start, 2.0 * start, radius), is_foreground_only(settings, radius)),
+        max(in_background(settings, radius), is_foreground_only(settings, radius)),
         textureSampleLevel(guessed, linear_sampler, small_uv, 0.0).r,
     );
     // Most of what is blurred needs nothing from the full size image.

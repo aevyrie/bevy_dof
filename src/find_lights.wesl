@@ -2,7 +2,7 @@
 //! The gather's few samples would hit them in some pixels and miss them in others.
 
 import bevy_render::maths::PI;
-import package::utils::{DepthOfField, luminance};
+import package::utils::{DepthOfField, in_foreground, luminance};
 import package::light::Light;
 
 /// The arguments of the draw of the lights.
@@ -22,7 +22,7 @@ struct DrawArguments {
 
 /// Things with a blur radius under the first of these are left to the gather, which has many samples
 /// for so few pixels, and all of a light is taken from the second. In pixels of the full size image.
-const DRAWN_RADII: vec2<f32> = vec2(2.0, 4.0);
+const DRAWN_RADII: vec2<f32> = vec2(1.0, 2.0);
 /// How much brighter than what is around it a light is, from the first, where some of it is taken,
 /// to the second, where all is.
 const CONTRAST: vec2<f32> = vec2(1.0, 3.0);
@@ -83,8 +83,12 @@ fn find_lights(@builtin(global_invocation_id) id: vec3<u32>) {
         if share > 0.0 {
             let index = atomicAdd(&draw_arguments.instance_count, 1u);
             if index < arrayLength(&lights) {
-                let light = excess * share;
+                var light = excess * share;
                 kept -= light;
+                if center.a < 0.0 {
+                    // The rest is in the slight blur of `composite`.
+                    light *= in_foreground(settings, center.a);
+                }
                 let extent = light_extent(pixel, size, center, around);
                 lights[index] = Light(light, center.a, extent.xy, extent.z);
             } else {

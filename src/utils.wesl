@@ -73,6 +73,12 @@ fn luminance(color: vec3<f32>) -> f32 {
     return dot(color, vec3(0.2126, 0.7152, 0.0722));
 }
 
+/// How much of something with this blur radius `composite` takes from the background layer.
+fn in_background(settings: DepthOfField, radius: f32) -> f32 {
+    let start = layers_start(settings);
+    return smoothstep(start, 2.0 * start, radius);
+}
+
 /// How much of something with this blur radius is in the foreground layer.
 fn in_foreground(settings: DepthOfField, radius: f32) -> f32 {
     let start = layers_start(settings);
