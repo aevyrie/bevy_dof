@@ -3,7 +3,7 @@
 
 import bevy_core_pipeline::fullscreen_vertex_shader::FullscreenVertexOutput;
 import package::utils::{
-    DepthOfField, FOREGROUND_START, TILE_SIZE, blur_radius, disc_coverage, finite, full_size_pixel,
+    DepthOfField, TILE_SIZE, blur_radius, disc_coverage, finite, full_size_pixel,
     is_foreground_only,
 };
 
@@ -21,8 +21,11 @@ import package::utils::{
 
 /// The largest blur radius, in half size pixels, that stays within a pixel of the full size image.
 const UNNOTICED_RADIUS: f32 = 0.25;
-/// What is beyond the focus is only from the half size background from this blur radius on.
-const BLURRED_RADIUS: f32 = 2.0;
+
+/// How much of something beyond the focus is from the half size background.
+fn background_share(radius: f32) -> f32 {
+    return smoothstep(1.0, 2.0, radius);
+}
 
 /// Blurs what is almost in focus, by up to 2 pixels to each side, at full resolution.
 fn slight_blur(pixel: vec2<i32>, radius: f32) -> vec3<f32> {
@@ -80,22 +83,20 @@ fn composite(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
 
     let half_position = position * 0.5;
     let half_uv = half_position / vec2<f32>(textureDimensions(background));
-    // Where all is blurred, the full size image and its depth, by far the most to read, aren't
-    // needed.
-    if tile.z >= BLURRED_RADIUS && tile.w <= FOREGROUND_START {
-        return vec4(finite(textureSampleLevel(background, linear_sampler, half_uv, 0.0).rgb), 1.0);
-    }
-
-    let radius = blur_radius(settings, textureLoad(depth, vec2<i32>(in.position.xy), 0));
     // How much of the half size background to use: where it is blurred, and where it is guessed.
-    let blurred = max(
-        max(smoothstep(1.0, BLURRED_RADIUS, radius), is_foreground_only(radius)),
-        textureSampleLevel(guessed, linear_sampler, half_uv, 0.0).r,
-    );
-    // Most of what is blurred needs nothing from the full size image.
+    var blurred = 1.0;
     var color = vec3(0.0);
-    if blurred < 1.0 {
-        color = slight_blur(pixel, radius);
+    // Where it is all of a tile, the depth isn't needed to know. That and the full size image are by
+    // far the most to read.
+    if background_share(tile.z) < 1.0 && is_foreground_only(tile.w) < 1.0 {
+        let radius = blur_radius(settings, textureLoad(depth, vec2<i32>(in.position.xy), 0));
+        blurred = max(
+            max(background_share(radius), is_foreground_only(radius)),
+            textureSampleLevel(guessed, linear_sampler, half_uv, 0.0).r,
+        );
+        if blurred < 1.0 {
+            color = slight_blur(pixel, radius);
+        }
     }
     if blurred > 0.0 {
         color = mix(color, blurred_background(half_position), blurred);

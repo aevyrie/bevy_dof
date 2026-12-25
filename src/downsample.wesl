@@ -10,8 +10,8 @@ import package::utils::{DepthOfField, TILE_SIZE, blur_radius, finite, full_size_
 @else
 @group(0) @binding(2) var depth: texture_depth_2d;
 @group(0) @binding(3) var half_image: texture_storage_2d<rgba16float, write>;
-/// The largest blur radii of the foreground (x) and the background (y), both positive, and the
-/// smallest, signed (z).
+/// The largest blur radii of the foreground (x) and the background (y), both positive, then the
+/// smallest (z) and the largest (w) as they are, signed.
 @group(0) @binding(4) var tiles: texture_storage_2d<rgba16float, write>;
 @if(MOTION_VECTORS)
 @group(0) @binding(5) var motion_vectors: texture_2d<f32>;
@@ -19,7 +19,8 @@ import package::utils::{DepthOfField, TILE_SIZE, blur_radius, finite, full_size_
 @if(MOTION_VECTORS)
 @group(0) @binding(6) var half_motion: texture_storage_2d<r32uint, write>;
 
-var<workgroup> radii: array<f32, constants::TILE_SIZE * constants::TILE_SIZE>;
+/// The smallest and the largest blur radius in each texel.
+var<workgroup> radii: array<vec2<f32>, constants::TILE_SIZE * constants::TILE_SIZE>;
 
 /// Each workgroup is a tile.
 @compute @workgroup_size(constants::TILE_SIZE, constants::TILE_SIZE, 1)
@@ -61,15 +62,16 @@ fn downsample(
         }
     }
 
-    radii[index] = nearest;
+    let farthest = max(max(blurs[0], blurs[1]), max(blurs[2], blurs[3]));
+    radii[index] = vec2(nearest, farthest);
     workgroupBarrier();
     if index == 0u {
         var largest = vec2(0.0);
-        var smallest = radii[0];
+        var range = radii[0];
         for (var i = 0; i < TILE_SIZE * TILE_SIZE; i++) {
-            largest = max(largest, vec2(-radii[i], radii[i]));
-            smallest = min(smallest, radii[i]);
+            largest = max(largest, vec2(-radii[i].x, radii[i].x));
+            range = vec2(min(range.x, radii[i].x), max(range.y, radii[i].y));
         }
-        textureStore(tiles, vec2<i32>(tile.xy), vec4(largest, smallest, 0.0));
+        textureStore(tiles, vec2<i32>(tile.xy), vec4(largest, range));
     }
 }

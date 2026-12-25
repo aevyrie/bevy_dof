@@ -428,7 +428,7 @@ pub(crate) fn init_pipelines(
                     // Dilated tiles
                     image(),
                     // Background
-                    sampled_image(),
+                    image(),
                     // Foreground
                     sampled_image(),
                     // Guessed
