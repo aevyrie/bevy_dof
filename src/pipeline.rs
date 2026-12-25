@@ -49,6 +49,10 @@ pub struct DepthOfFieldPipelines {
     pub(crate) temporal_filter: CachedComputePipelineId,
     pub(crate) find_lights_layout: BindGroupLayoutDescriptor,
     pub(crate) find_lights: CachedComputePipelineId,
+    pub(crate) quarter_layout: BindGroupLayoutDescriptor,
+    pub(crate) quarter: CachedComputePipelineId,
+    pub(crate) quarter_gather_layout: BindGroupLayoutDescriptor,
+    pub(crate) quarter_gather: CachedRenderPipelineId,
     pub(crate) gather_layout: BindGroupLayoutDescriptor,
     pub(crate) gather: CachedRenderPipelineId,
     pub(crate) smooth_layers_layout: BindGroupLayoutDescriptor,
@@ -257,6 +261,54 @@ pub(crate) fn init_pipelines(
             .map(|format| color_target(format, blend))
             .to_vec()
     };
+    let quarter_layout = BindGroupLayoutDescriptor::new(
+        "dof_quarter_layout",
+        &BindGroupLayoutEntries::sequential(
+            ShaderStages::COMPUTE,
+            (
+                // Image without lights
+                image(),
+                // Quarter size image (write)
+                written_image(),
+            ),
+        ),
+    );
+    let quarter = compute_pipeline(
+        &cache,
+        "dof_quarter",
+        &quarter_layout,
+        load_embedded_asset!(assets, "quarter.wesl"),
+        shader_defs(false),
+    );
+
+    let gather_shader = load_embedded_asset!(assets, "gather.wesl");
+    let quarter_gather_layout = BindGroupLayoutDescriptor::new(
+        "dof_quarter_gather_layout",
+        &BindGroupLayoutEntries::sequential(
+            ShaderStages::FRAGMENT,
+            (
+                settings(),
+                // Quarter size image
+                image(),
+                // Dilated tiles
+                image(),
+            ),
+        ),
+    );
+    let mut quarter_defs = shader_defs(false);
+    quarter_defs.push("QUARTER".into());
+    let quarter_gather = cache.queue_render_pipeline(RenderPipelineDescriptor {
+        label: Some("dof_quarter_gather".into()),
+        layout: vec![quarter_gather_layout.clone()],
+        vertex: fullscreen_shader.to_vertex_state(),
+        fragment: Some(FragmentState {
+            shader: gather_shader.clone(),
+            shader_defs: quarter_defs,
+            targets: vec![color_target(FORMAT, None); 3],
+            ..default()
+        }),
+        ..default()
+    });
     let gather_layout = BindGroupLayoutDescriptor::new(
         "dof_gather_layout",
         &BindGroupLayoutEntries::sequential(
@@ -267,6 +319,13 @@ pub(crate) fn init_pipelines(
                 image(),
                 // Dilated tiles
                 image(),
+                // Quarter size background
+                sampled_image(),
+                // Quarter size foreground
+                sampled_image(),
+                // Quarter size guess
+                sampled_image(),
+                linear_sampler(),
             ),
         ),
     );
@@ -275,7 +334,7 @@ pub(crate) fn init_pipelines(
         layout: vec![gather_layout.clone()],
         vertex: fullscreen_shader.to_vertex_state(),
         fragment: Some(FragmentState {
-            shader: load_embedded_asset!(assets, "gather.wesl"),
+            shader: gather_shader,
             shader_defs: shader_defs(false),
             targets: layer_targets(None),
             ..default()
@@ -388,6 +447,10 @@ pub(crate) fn init_pipelines(
         temporal_filter,
         find_lights_layout,
         find_lights,
+        quarter_layout,
+        quarter,
+        quarter_gather_layout,
+        quarter_gather,
         gather_layout,
         gather,
         smooth_layers_layout,

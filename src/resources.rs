@@ -38,6 +38,9 @@ pub struct DepthOfFieldTextures {
     pub(crate) half_image: CachedTexture,
     /// Without the lights that are drawn separately.
     pub(crate) image_without_lights: CachedTexture,
+    pub(crate) quarter_image: CachedTexture,
+    /// See `QuarterLayers` in `gather.wesl`.
+    pub(crate) quarter_layers: [CachedTexture; 3],
     pub(crate) tiles: CachedTexture,
     pub(crate) dilated_tiles: CachedTexture,
     pub(crate) layers: LayerTextures,
@@ -129,6 +132,7 @@ pub(crate) fn prepare_textures(
 ) {
     for (view, uniform) in &views {
         let half_size = uniform.half_size();
+        let quarter_size = uniform.quarter_size();
         let tile_count = uniform.tile_count();
         let mut storage = |label, size| {
             cache.get(
@@ -138,8 +142,21 @@ pub(crate) fn prepare_textures(
         };
         let half_image = storage("dof_half_image", half_size);
         let image_without_lights = storage("dof_image_without_lights", half_size);
+        let quarter_image = storage("dof_quarter_image", quarter_size);
         let tiles = storage("dof_tiles", tile_count);
         let dilated_tiles = storage("dof_dilated_tiles", tile_count);
+        let quarter_layers = [
+            "dof_quarter_background",
+            "dof_quarter_foreground",
+            "dof_quarter_guess",
+        ]
+        .map(|label| {
+            let usage = TextureUsages::RENDER_ATTACHMENT;
+            cache.get(
+                &device,
+                texture_descriptor(label, quarter_size, FORMAT, usage),
+            )
+        });
         let mut attachment = |label, format| {
             cache.get(
                 &device,
@@ -149,6 +166,8 @@ pub(crate) fn prepare_textures(
         commands.entity(view).insert(DepthOfFieldTextures {
             half_image,
             image_without_lights,
+            quarter_image,
+            quarter_layers,
             tiles,
             dilated_tiles,
             layers: LayerTextures {

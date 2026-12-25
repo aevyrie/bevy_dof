@@ -184,6 +184,7 @@ impl Plugin for DepthOfFieldPlugin {
         embedded_asset!(app, "draw_lights.wesl");
         embedded_asset!(app, "find_lights.wesl");
         embedded_asset!(app, "gather.wesl");
+        embedded_asset!(app, "quarter.wesl");
         embedded_asset!(app, "smooth_layers.wesl");
         embedded_asset!(app, "temporal_filter.wesl");
         app.add_plugins((
