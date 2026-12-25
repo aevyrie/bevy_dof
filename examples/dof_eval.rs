@@ -622,8 +622,10 @@ fn polish_floor(
             continue;
         }
         let polished = StandardMaterial {
-            perceptual_roughness: 0.15,
+            perceptual_roughness: 0.3,
             metallic_roughness_texture: None,
+            // Its texture has no mipmaps, so a polished floor would sparkle.
+            normal_map_texture: None,
             ..materials.get(&material.0).unwrap().clone()
         };
         material.0 = materials.add(polished);
