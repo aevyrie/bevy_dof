@@ -13,7 +13,7 @@ import package::utils::{
 @group(0) @binding(2) var depth: texture_depth_multisampled_2d;
 @else
 @group(0) @binding(2) var depth: texture_depth_2d;
-@group(0) @binding(3) var tiles: texture_2d<f32>;
+@group(0) @binding(3) var dilated_tiles: texture_2d<f32>;
 @group(0) @binding(4) var background: texture_2d<f32>;
 @group(0) @binding(5) var foreground: texture_2d<f32>;
 @group(0) @binding(6) var guessed: texture_2d<f32>;
@@ -67,7 +67,7 @@ fn composite(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     let original = textureLoad(source, vec2<i32>(in.position.xy), 0).rgb;
     let position = in.position.xy - vec2<f32>(settings.viewport.xy);
     let pixel = vec2<i32>(position);
-    let largest = textureLoad(tiles, pixel / (TILE_SIZE * 2), 0).xy;
+    let largest = textureLoad(dilated_tiles, pixel / (TILE_SIZE * 2), 0).xy;
     if max(largest.x, largest.y) < UNNOTICED_RADIUS {
         return vec4(original, 1.0);
     }

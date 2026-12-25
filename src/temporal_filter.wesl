@@ -18,7 +18,7 @@ import package::utils::{DepthOfField, finite, full_size_pixel, luminance};
 /// The average up to this frame.
 @group(0) @binding(7) var new_history: texture_storage_2d<rgba16float, write>;
 
-/// The share of the history in each new average, which so is over about ten frames.
+/// The share of the history in each new average, which makes it one over about ten frames.
 const HISTORY_WEIGHT: f32 = 0.9;
 /// The least brightness in the history, which half floats can still tell from 0.
 const MIN_BRIGHTNESS: f32 = 1e-4;

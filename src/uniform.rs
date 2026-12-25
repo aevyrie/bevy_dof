@@ -12,7 +12,7 @@ use core::f32::consts::PI;
 use crate::{
     DepthOfField,
     pipeline::CompositePipelineId,
-    resources::{DepthOfFieldHistory, DepthOfFieldLights, DepthOfFieldTextures},
+    resources::{DepthOfFieldHistory, DepthOfFieldLights, DepthOfFieldTextures, TILE_SIZE},
 };
 
 /// A distance far enough to be infinity, which not every platform can give a shader.
@@ -52,7 +52,7 @@ pub struct DepthOfFieldUniform {
     reset: u32,
 }
 
-/// Like [`f32::clamp`], but not a number becomes `low`.
+/// Like [`f32::clamp`], but NaN becomes `low`.
 fn clamp(value: f32, low: f32, high: f32) -> f32 {
     if value.is_nan() {
         low
@@ -131,6 +131,11 @@ impl DepthOfFieldUniform {
     /// The size of the half size image, which covers the viewport.
     pub(crate) fn half_size(&self) -> UVec2 {
         self.viewport.zw().map(|n| n.div_ceil(2))
+    }
+
+    /// The size of the half size image in tiles.
+    pub(crate) fn tile_count(&self) -> UVec2 {
+        self.half_size().map(|n| n.div_ceil(TILE_SIZE))
     }
 }
 

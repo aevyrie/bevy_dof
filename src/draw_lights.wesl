@@ -3,6 +3,7 @@
 import bevy_render::maths::PI;
 import bevy_render::view::uv_to_ndc;
 import package::utils::{DepthOfField, aperture_edge, disc_coverage, in_foreground};
+import package::layers::Layers;
 import package::light::Light;
 
 @group(0) @binding(0) var<uniform> settings: DepthOfField;
@@ -30,15 +31,8 @@ fn light_vertex(
     return out;
 }
 
-struct LitLayers {
-    @location(0) background: vec4<f32>,
-    @location(1) foreground: vec4<f32>,
-    /// Nothing, but this is drawn in the same pass as `smooth_layers`.
-    @location(2) guessed: f32,
-}
-
 @fragment
-fn draw_light(in: LightVertex) -> LitLayers {
+fn draw_light(in: LightVertex) -> Layers {
     let light = lights[in.index];
     let radius = abs(light.radius);
     let beyond = light.radius > 0.0;
@@ -60,5 +54,6 @@ fn draw_light(in: LightVertex) -> LitLayers {
     }
     let inside = disc_coverage(reach * edge, distance) * saturate(reach);
     let color = vec4(light.color * inside / (PI * radius * radius), 0.0);
-    return LitLayers(select(vec4(0.0), color, beyond), select(color, vec4(0.0), beyond), 0.0);
+    // Adds nothing to `guessed`, which is a target because `smooth_layers` is in the same pass.
+    return Layers(select(vec4(0.0), color, beyond), select(color, vec4(0.0), beyond), 0.0);
 }

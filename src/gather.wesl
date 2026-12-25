@@ -11,7 +11,7 @@ import package::utils::{
 
 @group(0) @binding(0) var<uniform> settings: DepthOfField;
 @group(0) @binding(1) var half_image: texture_2d<f32>;
-@group(0) @binding(2) var tiles: texture_2d<f32>;
+@group(0) @binding(2) var dilated_tiles: texture_2d<f32>;
 
 /// The same every frame, as not every camera has temporal antialiasing to average it out.
 fn noise(pixel: vec2<f32>) -> f32 {
@@ -122,7 +122,7 @@ fn gather_foreground(position: vec2<f32>, largest: f32, turn: f32, jitter: f32) 
 fn gather(in: FullscreenVertexOutput) -> Layers {
     let pixel = vec2<i32>(in.position.xy);
     let center = textureLoad(half_image, pixel, 0);
-    let largest_foreground = textureLoad(tiles, pixel / TILE_SIZE, 0).x;
+    let largest_foreground = textureLoad(dilated_tiles, pixel / TILE_SIZE, 0).x;
     let turn = noise(in.position.xy) * PI_2;
     // Unrelated to the turn.
     let jitter = noise(in.position.yx + 37.0);

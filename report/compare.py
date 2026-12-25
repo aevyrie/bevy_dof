@@ -64,7 +64,8 @@ if __name__ == "__main__":
         light = image.sum() / truth.sum()
         print(f"{path:32} error {whole:5.2f}   worst tenth {worst:5.2f}   light {100 * light:5.1f}%")
     if args.png:
-        x, y, w, h = (int(n) for n in args.crop.split(",")) if args.crop else (0, 0, truth.shape[1], truth.shape[0])
+        height, width = truth.shape[:2]
+        x, y, w, h = map(int, args.crop.split(",")) if args.crop else (0, 0, width, height)
         row = np.concatenate([look(i)[y:y + h, x:x + w] for i in images], 1)
         out = Image.fromarray(row.round().astype(np.uint8))
         out.resize((out.width * args.zoom, out.height * args.zoom), Image.NEAREST).save(args.png)

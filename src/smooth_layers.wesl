@@ -4,7 +4,7 @@ import bevy_core_pipeline::fullscreen_vertex_shader::FullscreenVertexOutput;
 import package::layers::Layers;
 import package::utils::{SMOOTHED_RADII, TILE_SIZE};
 
-@group(0) @binding(0) var tiles: texture_2d<f32>;
+@group(0) @binding(0) var dilated_tiles: texture_2d<f32>;
 @group(0) @binding(1) var background: texture_2d<f32>;
 @group(0) @binding(2) var foreground: texture_2d<f32>;
 @group(0) @binding(3) var guessed: texture_2d<f32>;
@@ -36,7 +36,7 @@ fn smooth_layers(in: FullscreenVertexOutput) -> Layers {
         out.background = vec4(sum.rgb / sum.a, out.background.a);
     }
 
-    let foreground_smoothing = smoothing(textureLoad(tiles, pixel / TILE_SIZE, 0).x);
+    let foreground_smoothing = smoothing(textureLoad(dilated_tiles, pixel / TILE_SIZE, 0).x);
     if foreground_smoothing > 0.0 {
         var front = vec4(0.0);
         var guess = 0.0;

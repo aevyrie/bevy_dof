@@ -124,7 +124,7 @@ pub(crate) fn prepare_textures(
 ) {
     for (view, uniform) in &views {
         let half_size = uniform.half_size();
-        let tile_count = half_size.map(|n| n.div_ceil(TILE_SIZE));
+        let tile_count = uniform.tile_count();
         let mut storage = |label, size| {
             cache.get(
                 &device,

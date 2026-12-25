@@ -222,7 +222,11 @@ pub(crate) fn init_pipelines(
         false,
     );
 
-    let layer_targets = [FORMAT, FORMAT, GUESSED_FORMAT].map(|format| color_target(format, None));
+    let layer_targets = |blend| {
+        [FORMAT, FORMAT, GUESSED_FORMAT]
+            .map(|format| color_target(format, blend))
+            .to_vec()
+    };
     let gather_layout = BindGroupLayoutDescriptor::new(
         "dof_gather_layout",
         &BindGroupLayoutEntries::sequential(
@@ -243,7 +247,7 @@ pub(crate) fn init_pipelines(
         fragment: Some(FragmentState {
             shader: load_embedded_asset!(assets, "gather.wesl"),
             shader_defs: shader_defs(false),
-            targets: layer_targets.to_vec(),
+            targets: layer_targets(None),
             ..default()
         }),
         ..default()
@@ -272,7 +276,7 @@ pub(crate) fn init_pipelines(
         fragment: Some(FragmentState {
             shader: load_embedded_asset!(assets, "smooth_layers.wesl"),
             shader_defs: shader_defs(false),
-            targets: layer_targets.to_vec(),
+            targets: layer_targets(None),
             ..default()
         }),
         ..default()
@@ -316,9 +320,7 @@ pub(crate) fn init_pipelines(
         fragment: Some(FragmentState {
             shader: draw_lights_shader,
             shader_defs: shader_defs(false),
-            targets: [FORMAT, FORMAT, GUESSED_FORMAT]
-                .map(|format| color_target(format, add))
-                .to_vec(),
+            targets: layer_targets(add),
             ..default()
         }),
         ..default()

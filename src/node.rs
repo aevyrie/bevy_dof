@@ -16,7 +16,7 @@ use bevy::{
 
 use crate::{
     pipeline::{CompositePipelineId, DepthOfFieldPipelines},
-    resources::{DepthOfFieldHistory, DepthOfFieldLights, DepthOfFieldTextures, TILE_SIZE},
+    resources::{DepthOfFieldHistory, DepthOfFieldLights, DepthOfFieldTextures, LayerTextures},
     uniform::DepthOfFieldUniform,
 };
 
@@ -30,6 +30,11 @@ fn attachment(view: &TextureView) -> Option<RenderPassColorAttachment<'_>> {
         resolve_target: None,
         ops: default(),
     })
+}
+
+fn layer_attachments(layers: &LayerTextures) -> [Option<RenderPassColorAttachment<'_>>; 3] {
+    [&layers.background, &layers.foreground, &layers.guessed]
+        .map(|texture| attachment(&texture.default_view))
 }
 
 /// Draws the depth of field of one view, in [`Core3dSystems::EarlyPostProcess`].
@@ -196,7 +201,7 @@ pub fn depth_of_field(
 
     {
         // A workgroup of all but `dilate.wesl` is a tile.
-        let tile_count = uniform.half_size().map(|n| n.div_ceil(TILE_SIZE));
+        let tile_count = uniform.tile_count();
         let dilate_count = tile_count.map(|n| n.div_ceil(DILATE_WORKGROUP_SIZE));
         let mut pass = ctx
             .command_encoder()
@@ -221,8 +226,7 @@ pub fn depth_of_field(
     }
 
     {
-        let targets = [&layers.background, &layers.foreground, &layers.guessed]
-            .map(|texture| attachment(&texture.default_view));
+        let targets = layer_attachments(layers);
         let mut pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
             label: Some("dof_gather"),
             color_attachments: &targets,
@@ -234,12 +238,7 @@ pub fn depth_of_field(
     }
 
     {
-        let targets = [
-            &smoothed_layers.background,
-            &smoothed_layers.foreground,
-            &smoothed_layers.guessed,
-        ]
-        .map(|texture| attachment(&texture.default_view));
+        let targets = layer_attachments(smoothed_layers);
         let mut pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
             label: Some("dof_smooth_layers"),
             color_attachments: &targets,

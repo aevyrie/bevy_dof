@@ -285,7 +285,8 @@ fn read_back(timing: Res<Timing>, queue: Res<RenderQueue>) {
         times.sort_by(f64::total_cmp);
         let at = |percent: usize| times[(times.len() - 1) * percent / 100];
         info!(
-            "depth of field timing, {:?}, GPU ms over {} frames: min {:.3}, p10 {:.3}, median {:.3}, p90 {:.3}, max {:.3}",
+            "depth of field timing, {:?}, GPU ms over {} frames: \
+             min {:.3}, p10 {:.3}, median {:.3}, p90 {:.3}, max {:.3}",
             CONFIG.implementation,
             times.len(),
             at(0),

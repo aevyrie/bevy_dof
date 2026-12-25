@@ -51,8 +51,8 @@ height give the same amount of blur in both, up to the largest blur of each. Whe
 `reset` for that frame.
 
 It runs before temporal antialiasing, motion blur and bloom. Temporal antialiasing makes small bright things flicker as
-they move, and blurring them afterward would make whole discs flicker. With motion vectors and without MSAA, this averages
-the image over the last frames itself. Lights that last are left out of that average, which would smear them.
+they move, and blurring them afterward would make whole discs flicker. With motion vectors and without MSAA, this
+averages the image over the last frames itself. Lights that last are left out of that average, which would smear them.
 
 ## Results
 
@@ -71,12 +71,13 @@ These were rendered with a software Vulkan driver (llvmpipe), whose timings say 
 
 ## Limitations
 
-- Small bright things are each drawn as an image of the aperture, up to an eighth of the half size image's pixels.
-  Past that, the rest are sampled like everything else, which is grainy. What many of them cost on a GPU hasn't been measured.
+- Small bright things are each drawn as an image of the aperture, up to an eighth of the half size image's pixels. Past
+  that, the rest are sampled like everything else, which is grainy. What many of them cost on a GPU hasn't been
+  measured.
 - What a blurred thing in the foreground hides is guessed from what is around it. So that no line shows at its edge, the
   background just outside the edge fades to the guess too, and loses some detail there.
-- Without motion vectors, or with MSAA, glints smaller than a pixel flicker, each as a whole disc. With motion vectors and
-  without MSAA, small lights get dimmer while they move: by about a tenth in one test.
+- Without motion vectors, or with MSAA, glints smaller than a pixel flicker, each as a whole disc. With motion vectors
+  and without MSAA, small lights get dimmer while they move: by about a tenth in one test.
 - Transparent things blur like what is behind them.
 - The image comes out opaque, so it can't be used on a camera that is drawn over another's image.
 - Custom projections get no blur. WebGL2 and DLSS aren't supported.
@@ -92,8 +93,8 @@ cargo run --release --example depth_of_field
 Up and down move the focus, left and right change the f-number, and Space changes the shape of the aperture.
 
 `dof_eval` compares this crate, Bevy's own and the ground truth. Its scenes and settings are listed in
-`examples/dof_eval/main.rs`. Without `DOF_OUT` or `DOF_TIMING` it opens a window, where Space switches between implementations. To compare
-images (Python needs numpy and pillow):
+`examples/dof_eval/main.rs`. Without `DOF_OUT` or `DOF_TIMING` it opens a window, where Space switches between
+implementations. To compare images (Python needs numpy and pillow):
 
 ```
 cargo build --release --example dof_eval
