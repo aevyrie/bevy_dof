@@ -2,7 +2,7 @@
 
 import bevy_core_pipeline::fullscreen_vertex_shader::FullscreenVertexOutput;
 import bevy_pbr::render::utils::interleaved_gradient_noise;
-import bevy_render::maths::{PI, PI_2};
+import bevy_render::maths::PI_2;
 import package::layers::Layers;
 import package::utils::{
     DepthOfField, FOREGROUND_START, GOLDEN_ANGLE, SMOOTHED_RADII, TILE_SIZE, aperture_edge,
@@ -53,88 +53,104 @@ fn continue_background(position: vec2<f32>, nearness: f32, turn: f32, jitter: f3
     return sum.rgb / sum.a;
 }
 
+/// A point of a spiral that is spread evenly over the aperture.
+struct AperturePoint {
+    /// From the aperture's center, with y down as on screen.
+    offset: vec2<f32>,
+    /// How far along from the center to the edge.
+    along: f32,
+    /// How much of the aperture it stands for, relative to the others: the spiral puts as many
+    /// points in a narrow direction as in a wide one.
+    share: f32,
+}
+
+fn aperture_point(i: u32, turn: f32, jitter: f32) -> AperturePoint {
+    let angle = f32(i) * GOLDEN_ANGLE + turn;
+    let along = sqrt((f32(i) + jitter) / f32(settings.samples));
+    let edge = aperture_edge(settings, angle);
+    return AperturePoint(vec2(cos(angle), -sin(angle)) * along * edge, along, edge * edge);
+}
+
+/// Everything in focus or beyond, blurred by the pixel's own blur radius.
+fn gather_background(position: vec2<f32>, center: vec4<f32>, turn: f32, jitter: f32) -> vec3<f32> {
+    let count = f32(settings.samples);
+    var sum = vec4(center.rgb, 1.0) / max(center.a * center.a, 0.5);
+    for (var i = 0u; i < settings.samples; i++) {
+        let point = aperture_point(i, turn, jitter);
+        // The image of the aperture is upright beyond the focus, and upside down nearer than it.
+        let s = half_image_at(position - point.offset * center.a);
+        // Light from something beyond this pixel is cut off by this pixel's own surface, so it
+        // spreads here only as wide as this pixel's blur does.
+        let radius = min(max(s.a, 0.0), center.a);
+        let weight = disc_coverage(radius, point.along * center.a) / max(radius * radius, 0.5);
+        sum += vec4(s.rgb, 1.0) * weight * point.share * (1.0 - in_foreground(s.a));
+    }
+    return sum.rgb / sum.a;
+}
+
+/// The foreground in two parts, multiplied by their coverage, so that the nearer can cover the
+/// farther.
+struct Foreground {
+    nearer: vec4<f32>,
+    farther: vec4<f32>,
+}
+
+fn gather_foreground(position: vec2<f32>, largest: f32, turn: f32, jitter: f32) -> Foreground {
+    // To the outside of the half pixel that a disc's edge fades over.
+    let reach = largest + 0.5;
+    var out: Foreground;
+    for (var i = 0u; i < settings.samples; i++) {
+        let point = aperture_point(i, turn, jitter);
+        let s = half_image_at(position + point.offset * reach);
+        let radius = max(-s.a, 0.5);
+        let reaches = disc_coverage(radius, point.along * reach) * in_foreground(s.a);
+        // Its light is spread over its disc, and this point stands for a part of the kernel's.
+        let spread = reach * reach / (radius * radius * f32(settings.samples));
+        let light = vec4(s.rgb, 1.0) * reaches * point.share * spread;
+        let near = is_nearer(radius, largest);
+        out.nearer += light * near;
+        out.farther += light * (1.0 - near);
+    }
+    // One surface that passes from near to far has some of each, adding up to all of the pixel.
+    // Past that, the farther part is covered.
+    out.nearer /= max(out.nearer.a, 1.0);
+    let left = min(out.farther.a, 1.0 - out.nearer.a);
+    out.farther *= left / max(out.farther.a, 1e-6);
+    return out;
+}
+
 @fragment
 fn gather(in: FullscreenVertexOutput) -> Layers {
     let pixel = vec2<i32>(in.position.xy);
     let center = textureLoad(half_image, pixel, 0);
-    let largest = textureLoad(tiles, pixel / TILE_SIZE, 0).xy;
-    var out: Layers;
-    out.background = vec4(center.rgb, max(center.a, 0.0));
-    out.foreground = vec4(0.0);
-    out.guessed = 0.0;
-
-    let background_radius = center.a;
-    let foreground_radius = largest.x;
-    let blur_background = background_radius > 0.5;
-    let blur_foreground = foreground_radius > FOREGROUND_START;
-    if !blur_background && !blur_foreground {
-        return out;
-    }
-
+    let largest_foreground = textureLoad(tiles, pixel / TILE_SIZE, 0).x;
     let turn = noise(in.position.xy) * PI_2;
     // Unrelated to the turn.
     let jitter = noise(in.position.yx + 37.0);
-    let count = f32(settings.samples);
-    var behind = vec4(center.rgb, 1.0) * PI / (count * max(background_radius * background_radius, 0.5));
-    // The foreground in two parts, so that the nearer can cover the farther.
-    var nearer = vec4(0.0);
-    var farther = vec4(0.0);
-    for (var i = 0u; i < settings.samples; i++) {
-        // Points spread evenly over the aperture, on a spiral.
-        let angle = f32(i) * GOLDEN_ANGLE + turn;
-        let along = sqrt((f32(i) + jitter) / count);
-        let edge = aperture_edge(settings, angle);
-        // Up is negative on screen.
-        let point = vec2(cos(angle), -sin(angle)) * along * edge;
-        // The spiral puts as many points in a narrow direction as in a wide one.
-        let share = edge * edge;
 
-        // The image of the aperture is upright beyond the focus, and upside down nearer than it.
-        if blur_background {
-            let s = half_image_at(in.position.xy - point * background_radius);
-            let distance = along * background_radius;
-            // Light from something beyond this pixel is cut off by this pixel's own surface, so it
-            // spreads here only as wide as this pixel's blur does.
-            let radius = min(max(s.a, 0.0), background_radius);
-            let weight = disc_coverage(radius, distance) / max(radius * radius, 0.5);
-            behind += vec4(s.rgb, 1.0) * weight * share * (1.0 - in_foreground(s.a)) * PI / count;
-        }
-        if blur_foreground {
-            let s = half_image_at(in.position.xy + point * foreground_radius);
-            let radius = max(-s.a, 0.5);
-            let distance = along * foreground_radius;
-            let reaches = disc_coverage(radius, distance) * in_foreground(s.a);
-            // Its light is spread over its disc, and this point stands for a part of the kernel's.
-            let spread = foreground_radius * foreground_radius / (radius * radius * count);
-            let light = vec4(s.rgb, 1.0) * reaches * share * spread;
-            let near = is_nearer(radius, foreground_radius);
-            nearer += light * near;
-            farther += light * (1.0 - near);
+    var out: Layers;
+    out.background = vec4(center.rgb, max(center.a, 0.0));
+    if largest_foreground > FOREGROUND_START {
+        let foreground = gather_foreground(in.position.xy, largest_foreground, turn, jitter);
+        out.foreground = foreground.nearer + foreground.farther;
+
+        // Covered by something nearer than what this pixel shows, or showing the foreground itself.
+        let covered = foreground.nearer.a * (1.0 - is_nearer(-center.a, largest_foreground));
+        let outside = smoothstep(0.0, 0.4, covered);
+        out.guessed = max(outside, is_foreground_only(center.a));
+        if out.guessed > 0.0 {
+            let nearness = max(mix(-center.a, largest_foreground, outside), 1.0);
+            let guess = continue_background(in.position.xy, nearness, turn, jitter);
+            // The guess is noisy too, so blurred enough to be smoothed.
+            out.background = vec4(guess, max(out.background.a, out.guessed * SMOOTHED_RADII.y));
         }
     }
-    if blur_background {
-        out.background = vec4(behind.rgb / behind.a, background_radius);
-    }
-    if !blur_foreground {
-        return out;
-    }
-
-    // One surface that passes from near to far has some of each, adding up to all of the pixel.
-    // Past that, the farther part is covered.
-    nearer /= max(nearer.a, 1.0);
-    let left = min(farther.a, 1.0 - nearer.a);
-    out.foreground = nearer + farther * left / max(farther.a, 1e-6);
-
-    // Covered by something nearer than what this pixel shows, or showing the foreground itself.
-    let covered = nearer.a * (1.0 - is_nearer(-center.a, foreground_radius));
-    let outside = smoothstep(0.0, 0.4, covered);
-    out.guessed = max(outside, is_foreground_only(center.a));
-    if out.guessed > 0.0 {
-        let nearness = max(mix(-center.a, foreground_radius, outside), 1.0);
-        let guess = continue_background(in.position.xy, nearness, turn, jitter);
-        // The guess is noisy too, so blurred enough to be smoothed.
-        let blurred_by = max(out.background.a, out.guessed * SMOOTHED_RADII.y);
-        out.background = vec4(mix(out.background.rgb, guess, out.guessed), blurred_by);
+    if out.guessed < 1.0 {
+        var color = center.rgb;
+        if center.a > 0.5 {
+            color = gather_background(in.position.xy, center, turn, jitter);
+        }
+        out.background = vec4(mix(color, out.background.rgb, out.guessed), out.background.a);
     }
     return out;
 }

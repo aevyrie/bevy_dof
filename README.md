@@ -17,33 +17,49 @@ field:
 
 ```toml
 [dependencies]
+bevy = { git = "https://github.com/bevyengine/bevy", rev = "277894e176939340d808f8e277536874b20c7229" }
 bevy_dof = { git = "https://github.com/aevyrie/bevy_dof" }
 ```
 
+That is a commit of Bevy's `main`, the same as `bevy_lens_flare` uses. Write its `rev` exactly like this: Cargo takes a
+shortened one for a different crate.
+
 ```rust
-use bevy::prelude::*;
+use bevy::{core_pipeline::prepass::MotionVectorPrepass, prelude::*};
 use bevy_dof::{DepthOfField, DepthOfFieldPlugin};
 
-App::new().add_plugins((DefaultPlugins, DepthOfFieldPlugin))
-    // ...
+fn main() {
+    App::new()
+        .add_plugins((DefaultPlugins, DepthOfFieldPlugin))
+        .add_systems(Startup, setup)
+        .run();
+}
+
+fn setup(mut commands: Commands) {
+    commands.spawn((
+        Camera3d::default(),
+        DepthOfField { focal_distance: 4.0, aperture_f_stops: 1.4, ..default() },
+        // Optional: without these two, small bright things flicker.
+        MotionVectorPrepass,
+        Msaa::Off,
+    ));
+}
 ```
 
-Then add `bevy_dof::DepthOfField` to a camera, instead of Bevy's own `DepthOfField`. Don't use both on one camera. The
-same focal distance, f-number and sensor height give the same amount of blur in both. When the camera cuts to another
-view, set `reset` for that frame.
+This is instead of Bevy's own `DepthOfField`; don't use both on one camera. The same focal distance, f-number and sensor
+height give the same amount of blur in both, up to the largest blur of each. When the camera cuts to another view, set
+`reset` for that frame.
 
-Bevy is pinned to `main` at `277894e17`, the same commit as `bevy_lens_flare`; your app must use the same Bevy.
-
-It runs before temporal antialiasing, motion blur and bloom. After temporal antialiasing, which makes small bright
-things flicker as they move, the whole disc that each blurs into would flicker. With motion vectors, which temporal
-antialiasing requires, it averages what it blurs over the last frames itself, but for lasting lights, which that would
-smear.
+It runs before temporal antialiasing, motion blur and bloom. Temporal antialiasing makes small bright things flicker as
+they move, and blurring them afterward would make whole discs flicker. With motion vectors and without MSAA, this averages
+the image over the last frames itself. Lights that last are left out of that average, which would smear them.
 
 ## Results
 
 The ground truth is the average of 256 views from points across the lens (2048 for `night`), each a full render. Errors
 are the root mean square difference of the tonemapped images, on a scale of 0 to 255, at 1280x720 with 48 samples. The
-worst tenth is over the tenth of the image's 16x16 blocks with the most error.
+worst tenth is over the tenth of the image's 16x16 blocks with the most error. The aperture is round, but for Bevy's,
+which always has six blades, and is compared with a ground truth that has them too.
 
 | Scene | This crate | Worst tenth | Bevy (bokeh) | Worst tenth |
 |---|---|---|---|---|
@@ -64,8 +80,8 @@ These were rendered with a software Vulkan driver (llvmpipe), whose timings say 
 - Transparent things blur like what is behind them.
 - The image comes out opaque, so it can't be used on a camera that is drawn over another's image.
 - Custom projections get no blur. WebGL2 and DLSS aren't supported.
-- `bevy_lens_flare` recognizes only Bevy's own depth of field, so with this one, and no temporal antialiasing or motion
-  blur of Bevy's, it adds its flares before the blur.
+- `bevy_lens_flare` adds its flares after the blur, but may make them from the image before or after it, as the order
+  isn't set.
 
 ## Examples
 
@@ -76,19 +92,20 @@ cargo run --release --example depth_of_field
 Up and down move the focus, left and right change the f-number, and Space changes the shape of the aperture.
 
 `dof_eval` compares this crate, Bevy's own and the ground truth. Its scenes and settings are listed in
-`examples/dof_eval.rs`. Without `DOF_OUT` it opens a window, where Space switches between implementations. To compare
+`examples/dof_eval/main.rs`. Without `DOF_OUT` it opens a window, where Space switches between implementations. To compare
 images (Python needs numpy and pillow):
 
 ```
-cargo build --release --example dof_eval --features timing
+cargo build --release --example dof_eval
 DOF_OUT=truth DOF_IMPL=truth target/release/examples/dof_eval
 DOF_OUT=new target/release/examples/dof_eval
+DOF_OUT=truth_old DOF_IMPL=truth DOF_BLADES=6 DOF_ROTATION=30 target/release/examples/dof_eval
 DOF_OUT=old DOF_IMPL=old target/release/examples/dof_eval
-python3 report/compare.py out/truth.hdr16 out/new.hdr16 out/old.hdr16 --png out/compare.png
+python3 report/compare.py out/truth.hdr16 out/new.hdr16 --png out/new.png
+python3 report/compare.py out/truth_old.hdr16 out/old.hdr16 --png out/old.png
 ```
 
-For the other rows of the table, add `DOF_TAA=1` to all three, or `DOF_SCENE=night` to all three and `DOF_LENS=2048` to
-the truth. The `courtyard` and `courtyard_night` scenes, flight helmets in Sponza, need their models downloaded first,
+For the other rows of the table, add `DOF_TAA=1` or `DOF_SCENE=night` to all four. The `courtyard` and `courtyard_night` scenes, flight helmets in Sponza, need their models downloaded first,
 with `python3 report/fetch_assets.py`, which says what their licenses are.
 
 To log the GPU time of each, by day and by night:

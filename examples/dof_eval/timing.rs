@@ -1,28 +1,31 @@
-//! GPU timing, for measuring: with the `timing` feature, every 120 frames the time that depth of
-//! field took is logged as percentiles, this crate's or Bevy's, whichever the camera has. The first
-//! 120 are left out, as the GPU's clock speed is still settling.
+//! Every 120 frames, logs the time that depth of field took on the GPU as percentiles, this crate's or
+//! Bevy's. The first 120 are left out, as the GPU's clock speed is still settling.
 //!
 //! The time is between the ends of two one-texel render passes, just before and just after, each
 //! reading the image the effect reads or writes, so that they wait for it. Metal has no timestamps
 //! inside encoders, and stamps of its compute and render passes don't share a timeline.
 //!
 //! Bevy's pass is private, so its stamps can only be placed around bloom, depth of field and
-//! tonemapping together. Time it on a camera with `Tonemapping::None` and no other effects, as the
-//! `dof_eval` example does, where nothing else runs between them.
-//!
-//! Needs the device feature `TIMESTAMP_QUERY`; without it, nothing is measured.
+//! tonemapping together. The camera has `Tonemapping::None` and no bloom, so that nothing else runs
+//! between them.
 
+use crate::{CONFIG, Impl};
 use bevy::{
-    core_pipeline::schedule::{Core3d, Core3dSystems},
-    post_process::dof as builtin,
+    anti_alias::taa::temporal_anti_alias,
+    core_pipeline::{
+        schedule::{Core3d, Core3dSystems},
+        tonemapping::tonemapping,
+    },
+    post_process::bloom::bloom,
     prelude::*,
     render::{
-        Render, RenderStartup, RenderSystems,
+        Render, RenderApp, RenderStartup, RenderSystems,
         render_resource::WgpuFeatures,
         renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery},
         view::ViewTarget,
     },
 };
+use bevy_dof::depth_of_field;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU8, Ordering},
@@ -42,7 +45,7 @@ const MARKER: &str = "
 /// Frames in flight.
 const RING: usize = 8;
 const FREE: u8 = 0;
-/// Stamped this frame or the last.
+/// Stamped this frame.
 const STAMPED: u8 = 1;
 const MAPPING: u8 = 2;
 const MAPPED: u8 = 3;
@@ -53,8 +56,6 @@ struct Slot {
     resolve: wgpu::Buffer,
     readback: wgpu::Buffer,
     state: Arc<AtomicU8>,
-    /// Whose depth of field it timed.
-    label: Mutex<&'static str>,
 }
 
 #[derive(Resource)]
@@ -71,8 +72,6 @@ struct Timing {
 struct State {
     /// This frame's slot.
     slot: usize,
-    /// Whose depth of field `times` are of.
-    label: &'static str,
     /// Each frame's time so far, in milliseconds.
     times: Vec<f64>,
     /// Whether the first frames, before the GPU settled at its clock speed, were left out.
@@ -82,50 +81,33 @@ struct State {
 /// How many frames each line of the log is of.
 const FRAMES: usize = 120;
 
-/// What a view has that uses an implementation of depth of field.
-trait Implementation: Component {
-    const LABEL: &'static str;
-}
-
-type Ours = crate::uniform::DepthOfFieldUniform;
-type Bevys = builtin::DepthOfFieldUniform;
-
-impl Implementation for Ours {
-    const LABEL: &'static str = "bevy_dof";
-}
-
-impl Implementation for Bevys {
-    const LABEL: &'static str = "Bevy's";
-}
-
-pub(crate) fn install(render_app: &mut SubApp) {
+pub fn plugin(app: &mut App) {
+    let render_app = app.sub_app_mut(RenderApp);
     render_app
         .add_systems(RenderStartup, init)
-        .add_systems(Render, read_back.in_set(RenderSystems::Cleanup))
-        .add_systems(
+        .add_systems(Render, read_back.in_set(RenderSystems::Cleanup));
+    if CONFIG.implementation == Impl::New {
+        render_app.add_systems(
             Core3d,
             (
-                stamp::<0, Ours>
-                    .before(crate::depth_of_field)
-                    .in_set(Core3dSystems::EarlyPostProcess),
-                stamp::<1, Ours>
-                    .after(crate::depth_of_field)
-                    .before(bevy::anti_alias::taa::temporal_anti_alias)
-                    .in_set(Core3dSystems::EarlyPostProcess),
-                stamp::<0, Bevys>
-                    .before(bevy::post_process::bloom::bloom)
-                    .in_set(Core3dSystems::PostProcess),
-                stamp::<1, Bevys>
-                    .after(bevy::core_pipeline::tonemapping::tonemapping)
-                    .in_set(Core3dSystems::PostProcess),
-            ),
+                stamp::<0>.before(depth_of_field),
+                stamp::<1>.after(depth_of_field).before(temporal_anti_alias),
+            )
+                .in_set(Core3dSystems::EarlyPostProcess),
         );
+    } else {
+        render_app.add_systems(
+            Core3d,
+            (stamp::<0>.before(bloom), stamp::<1>.after(tonemapping))
+                .in_set(Core3dSystems::PostProcess),
+        );
+    }
 }
 
 fn init(mut commands: Commands, device: Res<RenderDevice>, queue: Res<RenderQueue>) {
     if !device.features().contains(WgpuFeatures::TIMESTAMP_QUERY) {
-        info!("depth of field timing: the device has no timestamp queries");
-        return;
+        error!("The GPU has no timestamp queries, so depth of field can't be timed.");
+        std::process::exit(1);
     }
     let device = device.wgpu_device();
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -191,7 +173,6 @@ fn init(mut commands: Commands, device: Res<RenderDevice>, queue: Res<RenderQueu
                 resolve: buffer(wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC),
                 readback: buffer(wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST),
                 state: default(),
-                label: default(),
             })
             .collect(),
         period_ns: queue.get_timestamp_period(),
@@ -201,19 +182,17 @@ fn init(mut commands: Commands, device: Res<RenderDevice>, queue: Res<RenderQueu
 }
 
 /// Writes timestamp `INDEX` once everything before it that the view's image depends on is done.
-fn stamp<const INDEX: u32, F: Implementation>(
-    view: ViewQuery<&ViewTarget, With<F>>,
-    timing: Option<Res<Timing>>,
+fn stamp<const INDEX: u32>(
+    view: ViewQuery<&ViewTarget>,
+    timing: Res<Timing>,
     mut ctx: RenderContext,
 ) {
-    let Some(timing) = timing else { return };
     let slot = &timing.slots[timing.state.lock().unwrap().slot];
     let expected = if INDEX == 0 { FREE } else { STAMPED };
     if slot.state.load(Ordering::Acquire) != expected {
         return;
     }
     slot.state.store(STAMPED, Ordering::Release);
-    *slot.label.lock().unwrap() = F::LABEL;
     let image: &wgpu::TextureView = view.into_inner().main_texture_view();
     let group = timing.device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("dof_timing_marker"),
@@ -252,8 +231,7 @@ fn stamp<const INDEX: u32, F: Implementation>(
 /// Reads the slots that are done, and resolves this frame's. That is submitted on its own, after
 /// the frame, as resolving in the frame's own command buffers can read a stamp before it is
 /// written.
-fn read_back(timing: Option<Res<Timing>>, queue: Res<RenderQueue>) {
-    let Some(timing) = timing else { return };
+fn read_back(timing: Res<Timing>, queue: Res<RenderQueue>) {
     let mut state = timing.state.lock().unwrap();
     let slot = &timing.slots[state.slot];
     if slot.state.load(Ordering::Acquire) == STAMPED {
@@ -279,12 +257,6 @@ fn read_back(timing: Option<Res<Timing>>, queue: Res<RenderQueue>) {
                 if let Ok(bytes) = slot.readback.slice(..).get_mapped_range() {
                     let at = |i: usize| u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
                     let ms = at(8).wrapping_sub(at(0)) as f64 * timing.period_ns as f64 * 1e-6;
-                    let label = *slot.label.lock().unwrap();
-                    if state.label != label {
-                        state.label = label;
-                        state.settled = false;
-                        state.times.clear();
-                    }
                     // Clocks can jump.
                     if ms > 0.0 && ms < 1000.0 {
                         state.times.push(ms);
@@ -306,8 +278,8 @@ fn read_back(timing: Option<Res<Timing>>, queue: Res<RenderQueue>) {
         times.sort_by(f64::total_cmp);
         let at = |percent: usize| times[(times.len() - 1) * percent / 100];
         info!(
-            "depth of field timing, {}, GPU ms over {} frames: min {:.3}, p10 {:.3}, median {:.3}, p90 {:.3}, max {:.3}",
-            state.label,
+            "depth of field timing, {:?}, GPU ms over {} frames: min {:.3}, p10 {:.3}, median {:.3}, p90 {:.3}, max {:.3}",
+            CONFIG.implementation,
             times.len(),
             at(0),
             at(10),

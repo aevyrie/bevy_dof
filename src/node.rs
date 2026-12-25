@@ -6,8 +6,8 @@ use bevy::{
         diagnostic::RecordDiagnostics,
         extract_component::{ComponentUniforms, DynamicUniformIndex},
         render_resource::{
-            BindGroup, BindGroupEntries, ComputePassDescriptor, LoadOp, Operations, PipelineCache,
-            RenderPassColorAttachment, RenderPassDescriptor, StoreOp, TextureView,
+            BindGroup, BindGroupEntries, ComputePassDescriptor, PipelineCache,
+            RenderPassColorAttachment, RenderPassDescriptor, TextureView,
         },
         renderer::{RenderContext, ViewQuery},
         view::{Msaa, ViewDepthStencilTexture, ViewTarget},
@@ -30,20 +30,6 @@ fn attachment(view: &TextureView) -> Option<RenderPassColorAttachment<'_>> {
         resolve_target: None,
         ops: default(),
     })
-}
-
-fn render_pass<'a>(
-    label: &'static str,
-    color_attachments: &'a [Option<RenderPassColorAttachment<'a>>],
-) -> RenderPassDescriptor<'a> {
-    RenderPassDescriptor {
-        label: Some(label),
-        color_attachments,
-        depth_stencil_attachment: None,
-        timestamp_writes: None,
-        occlusion_query_set: None,
-        multiview_mask: None,
-    }
 }
 
 /// Draws the depth of field of one view, in [`Core3dSystems::EarlyPostProcess`].
@@ -73,7 +59,7 @@ pub fn depth_of_field(
         camera,
         target,
         depth,
-        &msaa,
+        msaa,
         uniform,
         uniform_index,
         textures,
@@ -81,7 +67,8 @@ pub fn depth_of_field(
         composite_id,
         history,
     ) = view.into_inner();
-    let (downsample_layout, downsample_id) = pipelines.downsample(msaa);
+    let multisampled = *msaa != Msaa::Off;
+    let (downsample_layout, downsample_id) = pipelines.downsample(multisampled);
     let (
         Some(downsample),
         Some(dilate),
@@ -109,7 +96,7 @@ pub fn depth_of_field(
         return;
     };
 
-    let device = ctx.render_device().clone();
+    let device = ctx.render_device();
     let layout = |descriptor| pipeline_cache.get_bind_group_layout(descriptor);
     let settings_offset = [uniform_index.index()];
     let post_process = target.post_process_write();
@@ -147,15 +134,14 @@ pub fn depth_of_field(
                 half_image,
                 history.last(),
                 &pipelines.linear_sampler,
-                &textures.filtered_image.default_view,
+                &history.filtered_image,
                 history.current(),
             )),
         ))
     });
-    let filtered_image = if temporal_filter_group.is_some() {
-        &textures.filtered_image.default_view
-    } else {
-        half_image
+    let filtered_image = match (&temporal_filter_group, history) {
+        (Some(_), Some((history, _))) => &history.filtered_image,
+        _ => half_image,
     };
     let find_lights_group = device.create_bind_group(
         "dof_find_lights",
@@ -193,7 +179,7 @@ pub fn depth_of_field(
     );
     let composite_group = device.create_bind_group(
         "dof_composite",
-        &layout(pipelines.composite_layout(msaa)),
+        &layout(pipelines.composite_layout(multisampled)),
         &BindGroupEntries::sequential((
             settings,
             post_process.source,
@@ -239,7 +225,11 @@ pub fn depth_of_field(
     {
         let targets = [&layers.background, &layers.foreground, &layers.guessed]
             .map(|texture| attachment(&texture.default_view));
-        let mut pass = ctx.begin_tracked_render_pass(render_pass("dof_gather", &targets));
+        let mut pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
+            label: Some("dof_gather"),
+            color_attachments: &targets,
+            ..default()
+        });
         pass.set_render_pipeline(gather);
         pass.set_bind_group(0, &gather_group, &settings_offset);
         pass.draw(0..3, 0..1);
@@ -252,26 +242,16 @@ pub fn depth_of_field(
             &smoothed_layers.guessed,
         ]
         .map(|texture| attachment(&texture.default_view));
-        let mut pass = ctx.begin_tracked_render_pass(render_pass("dof_smooth_layers", &targets));
+        let mut pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
+            label: Some("dof_smooth_layers"),
+            color_attachments: &targets,
+            ..default()
+        });
         pass.set_render_pipeline(smooth_layers);
         pass.set_bind_group(0, &smooth_layers_group, &[]);
         pass.draw(0..3, 0..1);
-    }
-
-    {
-        let targets = [&smoothed_layers.background, &smoothed_layers.foreground].map(|texture| {
-            Some(RenderPassColorAttachment {
-                view: &texture.default_view,
-                depth_slice: None,
-                resolve_target: None,
-                // Over what `smooth_layers` drew.
-                ops: Operations {
-                    load: LoadOp::Load,
-                    store: StoreOp::Store,
-                },
-            })
-        });
-        let mut pass = ctx.begin_tracked_render_pass(render_pass("dof_draw_lights", &targets));
+        // In the same pass, which spares tile-based GPUs from writing the layers and reading them
+        // back.
         pass.set_render_pipeline(draw_lights);
         pass.set_bind_group(0, &draw_lights_group, &settings_offset);
         pass.draw_indirect(&lights.draw_arguments, 0);
@@ -279,7 +259,11 @@ pub fn depth_of_field(
 
     {
         let targets = [attachment(post_process.destination)];
-        let mut pass = ctx.begin_tracked_render_pass(render_pass("dof_composite", &targets));
+        let mut pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
+            label: Some("dof_composite"),
+            color_attachments: &targets,
+            ..default()
+        });
         if let Some(viewport) = &camera.viewport {
             pass.set_camera_viewport(viewport);
         }

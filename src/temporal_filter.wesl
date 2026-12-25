@@ -3,7 +3,7 @@
 //! A glint that is there in one frame and gone in the next would otherwise be a whole disc that
 //! flickers. Lights that last are kept sharp.
 
-import package::utils::{DepthOfField, full_size_pixel, luminance};
+import package::utils::{DepthOfField, finite, full_size_pixel, luminance};
 
 @group(0) @binding(0) var<uniform> settings: DepthOfField;
 @group(0) @binding(1) var depth: texture_depth_2d;
@@ -27,7 +27,7 @@ const MIN_BRIGHTNESS: f32 = 1e-4;
 const LIGHT_CONTRAST: vec2<f32> = vec2(4.0, 8.0);
 /// It is this bright too, where 1 is about white, as an edge between black and white isn't a light.
 const LIGHT_BRIGHTNESS: vec2<f32> = vec2(4.0, 8.0);
-/// It was there before if the history has this share of its brightness. A speck that was there for
+/// It was there before if the history has this share of how much it stands out. A speck that was there for
 /// one frame leaves much less, as bright colors count little in the average. A light that moves
 /// leaves less than all of it, as the history is less sharp.
 const LASTING_SHARE: vec2<f32> = vec2(0.02, 0.08);
@@ -74,7 +74,7 @@ fn motion_at(texel: vec2<i32>) -> vec2<f32> {
     return textureLoad(motion_vectors, nearest_pixel, 0).xy;
 }
 
-@compute @workgroup_size(8, 8, 1)
+@compute @workgroup_size(constants::TILE_SIZE, constants::TILE_SIZE, 1)
 fn temporal_filter(@builtin(global_invocation_id) id: vec3<u32>) {
     let size = vec2<i32>(textureDimensions(half_image));
     let texel = vec2<i32>(id.xy);
@@ -137,9 +137,10 @@ fn temporal_filter(@builtin(global_invocation_id) id: vec3<u32>) {
                 brightest_before = max(brightest_before, luminance(s.rgb));
             }
         }
-        let is_lasting = smoothstep(LASTING_SHARE.x, LASTING_SHARE.y, brightest_before / high.a);
+        let share = max(brightest_before - low.a, 0.0) / (high.a - low.a);
+        let is_lasting = smoothstep(LASTING_SHARE.x, LASTING_SHARE.y, share);
         let gain = min(average.a / max(brightness, MIN_BRIGHTNESS), MAX_GAIN);
-        color = mix(color, center.rgb * gain, is_light * is_lasting);
+        color = mix(color, finite(center.rgb * gain), is_light * is_lasting);
     }
     textureStore(filtered_image, texel, vec4(color, center.a));
 }

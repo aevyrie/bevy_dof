@@ -11,23 +11,15 @@ publish = false
 
 [dependencies]
 # Bevy's main branch, pinned to the same commit as bevy_lens_flare.
-bevy = { git = "https://github.com/bevyengine/bevy", rev = "277894e176939340d808f8e277536874b20c7229", default-features = false, features = ["3d_bevy_render", "bevy_log"] }
-# Timestamp queries for the `timing` feature. Same version as Bevy's, so the types unify.
-wgpu = { version = "30", default-features = false, optional = true }
+bevy = { git = "https://github.com/bevyengine/bevy", rev = "277894e176939340d808f8e277536874b20c7229", default-features = false, features = ["bevy_anti_alias", "bevy_log", "bevy_pbr"] }
 
 [dev-dependencies]
 half = "2"
+# For timestamp queries. Same version as Bevy's, so the types unify.
+wgpu = { version = "30", default-features = false }
 # `jpeg` is for Sponza's textures, `bluenoise_texture` for less noisy reflections, and `webgpu` only
 # affects the web build.
 bevy = { git = "https://github.com/bevyengine/bevy", rev = "277894e176939340d808f8e277536874b20c7229", features = ["bluenoise_texture", "jpeg", "webgpu"] }
-
-[features]
-# Logs the GPU time of depth of field, this one's or Bevy's.
-timing = ["dep:wgpu"]
-
-[[example]]
-name = "dof_eval"
-required-features = ["timing"]
 
 # Bevy's.
 [lints.clippy]

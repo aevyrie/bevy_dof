@@ -24,10 +24,13 @@ import package::utils::{
 const UNNOTICED_RADIUS: f32 = 0.125;
 
 /// Blurs what is almost in focus, by up to a few pixels, at full resolution.
-fn slight_blur(pixel: vec2<i32>, sharp: vec3<f32>, radius: f32) -> vec3<f32> {
-    if abs(radius) < 2.0 * UNNOTICED_RADIUS {
+fn slight_blur(position: vec2<f32>, sharp: vec3<f32>, radius: f32) -> vec3<f32> {
+    let amount = smoothstep(UNNOTICED_RADIUS, 2.0 * UNNOTICED_RADIUS, abs(radius));
+    if amount == 0.0 {
         return sharp;
     }
+    let origin = vec2<f32>(settings.viewport.xy);
+    let last = vec2<f32>(settings.viewport.zw) - 0.5;
     // In pixels of the full size image.
     let reach = min(abs(radius) * 2.0, 4.0);
     var sum = vec4(sharp, 1.0);
@@ -36,16 +39,18 @@ fn slight_blur(pixel: vec2<i32>, sharp: vec3<f32>, radius: f32) -> vec3<f32> {
         let is_outer = i >= 4;
         let distance = select(0.55, 0.95, is_outer) * reach;
         let angle = select(f32(i) * HALF_PI + HALF_PI * 0.5, f32(i) * HALF_PI * 0.5, is_outer);
-        let offset = vec2<i32>(round(vec2(cos(angle), sin(angle)) * distance));
-        let at = full_size_pixel(settings, pixel + offset);
-        let other = blur_radius(settings, textureLoad(depth, at, 0));
+        // Interpolated between pixels, as whole ones would make the blur grow in visible steps.
+        let at = clamp(position + vec2(cos(angle), sin(angle)) * distance, vec2(0.5), last);
+        let uv = (origin + at) / vec2<f32>(textureDimensions(source));
+        let color = finite(textureSampleLevel(source, linear_sampler, uv, 0.0).rgb);
+        let pixel = full_size_pixel(settings, vec2<i32>(at));
+        let other = blur_radius(settings, textureLoad(depth, pixel, 0));
         let spread = min(abs(other) * 2.0, reach);
         // Something much nearer is in the foreground layer, which goes over this.
         let not_nearer = saturate(2.0 + other / max(-radius, 1.0));
-        let color = finite(textureLoad(source, at, 0).rgb);
         sum += vec4(color, 1.0) * disc_coverage(spread, distance) * not_nearer;
     }
-    return sum.rgb / sum.a;
+    return mix(sharp, sum.rgb / sum.a, amount);
 }
 
 /// The background at a position in the half size image, interpolated without the texels that aren't
@@ -85,7 +90,7 @@ fn composite(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     );
     var color = finite(original);
     if blurred < 1.0 {
-        color = slight_blur(pixel, color, radius);
+        color = slight_blur(position, color, radius);
     }
     if blurred > 0.0 {
         color = mix(color, blurred_background(half_position), blurred);

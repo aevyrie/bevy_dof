@@ -55,13 +55,13 @@ pub struct DepthOfFieldPipelines {
 impl DepthOfFieldPipelines {
     pub(crate) fn downsample(
         &self,
-        msaa: Msaa,
+        multisampled: bool,
     ) -> &(BindGroupLayoutDescriptor, CachedComputePipelineId) {
-        &self.downsample[(msaa != Msaa::Off) as usize]
+        &self.downsample[multisampled as usize]
     }
 
-    pub(crate) fn composite_layout(&self, msaa: Msaa) -> &BindGroupLayoutDescriptor {
-        &self.composite_layouts[(msaa != Msaa::Off) as usize]
+    pub(crate) fn composite_layout(&self, multisampled: bool) -> &BindGroupLayoutDescriptor {
+        &self.composite_layouts[multisampled as usize]
     }
 }
 
@@ -316,7 +316,9 @@ pub(crate) fn init_pipelines(
         fragment: Some(FragmentState {
             shader: draw_lights_shader,
             shader_defs: shader_defs(false),
-            targets: vec![color_target(FORMAT, add); 2],
+            targets: [FORMAT, FORMAT, GUESSED_FORMAT]
+                .map(|format| color_target(format, add))
+                .to_vec(),
             ..default()
         }),
         ..default()
@@ -330,7 +332,7 @@ pub(crate) fn init_pipelines(
                 (
                     settings(),
                     // The view's image
-                    image(),
+                    sampled_image(),
                     depth(multisampled),
                     // Dilated tiles
                     image(),
@@ -374,7 +376,7 @@ pub(crate) fn init_pipelines(
 
 #[derive(PartialEq, Eq, Hash, Clone, Copy)]
 pub struct CompositePipelineKey {
-    msaa: Msaa,
+    multisampled: bool,
     target_format: TextureFormat,
 }
 
@@ -384,11 +386,11 @@ impl SpecializedRenderPipeline for DepthOfFieldPipelines {
     fn specialize(&self, key: Self::Key) -> RenderPipelineDescriptor {
         RenderPipelineDescriptor {
             label: Some("dof_composite".into()),
-            layout: vec![self.composite_layout(key.msaa).clone()],
+            layout: vec![self.composite_layout(key.multisampled).clone()],
             vertex: self.fullscreen_shader.to_vertex_state(),
             fragment: Some(FragmentState {
                 shader: self.composite_shader.clone(),
-                shader_defs: shader_defs(key.msaa != Msaa::Off),
+                shader_defs: shader_defs(key.multisampled),
                 targets: vec![color_target(key.target_format, None)],
                 ..default()
             }),
@@ -410,7 +412,7 @@ pub(crate) fn prepare_composite_pipelines(
 ) {
     for (entity, view, &msaa) in &views {
         let key = CompositePipelineKey {
-            msaa,
+            multisampled: msaa != Msaa::Off,
             target_format: view.target_format,
         };
         let id = specialized.specialize(&cache, &pipelines, key);

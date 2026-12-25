@@ -1,12 +1,4 @@
-doc-valid-idents = [
-  "GameActivity",
-  "GilRs",
-  "glTF",
-  "NVidia",
-  "OpenXR",
-  "VSync",
-  "..",
-]
+doc-valid-idents = ["glTF", ".."]
 
 check-private-items = true
 

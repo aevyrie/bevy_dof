@@ -4,15 +4,16 @@ use bevy::{
     prelude::*,
     render::{
         render_resource::{
-            Buffer, BufferDescriptor, BufferInitDescriptor, BufferUsages, TextureDescriptor,
-            TextureDimension, TextureFormat, TextureUsages, TextureView,
+            Buffer, BufferDescriptor, BufferInitDescriptor, BufferUsages, DrawIndirectArgs,
+            PipelineCache, TextureDescriptor, TextureDimension, TextureFormat, TextureUsages,
+            TextureView,
         },
         renderer::{RenderDevice, RenderQueue},
         texture::{CachedTexture, TextureCache},
     },
 };
 
-use crate::uniform::DepthOfFieldUniform;
+use crate::{pipeline::CompositePipelineId, uniform::DepthOfFieldUniform};
 
 /// Pixels of the half size image along each side of a tile.
 pub(crate) const TILE_SIZE: u32 = 8;
@@ -31,8 +32,6 @@ const PIXELS_PER_LIGHT: u64 = 8;
 #[derive(Component)]
 pub struct DepthOfFieldTextures {
     pub(crate) half_image: CachedTexture,
-    /// The half size image averaged over the last frames.
-    pub(crate) filtered_image: CachedTexture,
     /// Without the lights that are drawn separately.
     pub(crate) image_without_lights: CachedTexture,
     pub(crate) tiles: CachedTexture,
@@ -55,6 +54,8 @@ pub(crate) struct LayerTextures {
 #[derive(Component)]
 pub struct DepthOfFieldHistory {
     textures: [TextureView; 2],
+    /// What the passes after `temporal_filter.wesl` use instead of the half size image.
+    pub(crate) filtered_image: TextureView,
     size: UVec2,
     /// Which of the textures is of this frame.
     current: usize,
@@ -104,7 +105,7 @@ pub(crate) fn configure_depth_usages(mut cameras: Query<&mut Camera3d, With<Dept
 }
 
 /// When the GPU was lost and recovered, removes what was made on the old one.
-pub(crate) fn remove_old_buffers(
+pub(crate) fn remove_lost_resources(
     mut commands: Commands,
     views: Query<Entity, Or<(With<DepthOfFieldHistory>, With<DepthOfFieldLights>)>>,
 ) {
@@ -131,7 +132,6 @@ pub(crate) fn prepare_textures(
             )
         };
         let half_image = storage("dof_half_image", half_size);
-        let filtered_image = storage("dof_filtered_image", half_size);
         let image_without_lights = storage("dof_image_without_lights", half_size);
         let tiles = storage("dof_tiles", tile_count);
         let dilated_tiles = storage("dof_dilated_tiles", tile_count);
@@ -143,7 +143,6 @@ pub(crate) fn prepare_textures(
         };
         commands.entity(view).insert(DepthOfFieldTextures {
             half_image,
-            filtered_image,
             image_without_lights,
             tiles,
             dilated_tiles,
@@ -164,16 +163,20 @@ pub(crate) fn prepare_textures(
 pub(crate) fn prepare_history(
     mut commands: Commands,
     device: Res<RenderDevice>,
+    pipeline_cache: Res<PipelineCache>,
     mut views: Query<(
         Entity,
         &DepthOfFieldUniform,
+        &CompositePipelineId,
         &Msaa,
         Has<MotionVectorPrepass>,
         Option<&mut DepthOfFieldHistory>,
     )>,
 ) {
-    for (view, uniform, msaa, has_motion_vectors, history) in &mut views {
-        if !has_motion_vectors || *msaa != Msaa::Off {
+    for (view, uniform, composite, msaa, has_motion_vectors, history) in &mut views {
+        // While the pipeline isn't ready nothing is drawn, and the history would fall behind.
+        let is_ready = pipeline_cache.get_render_pipeline(composite.0).is_some();
+        if !has_motion_vectors || *msaa != Msaa::Off || !is_ready {
             if history.is_some() {
                 commands.entity(view).remove::<DepthOfFieldHistory>();
             }
@@ -199,6 +202,7 @@ pub(crate) fn prepare_history(
         };
         commands.entity(view).insert(DepthOfFieldHistory {
             textures: ["dof_history_a", "dof_history_b"].map(texture),
+            filtered_image: texture("dof_filtered_image"),
             size,
             current: 0,
         });
@@ -211,15 +215,17 @@ pub(crate) fn prepare_lights(
     queue: Res<RenderQueue>,
     views: Query<(Entity, &DepthOfFieldUniform, Option<&DepthOfFieldLights>)>,
 ) {
-    // A `DrawIndirectArgs` with four corners each, and no lights yet.
-    let arguments = [4_u32, 0, 0, 0];
-    let arguments: &[u8] = &arguments.map(u32::to_ne_bytes).concat();
+    // Four corners each, and no lights yet.
+    let arguments = DrawIndirectArgs {
+        vertex_count: 4,
+        ..default()
+    };
     for (view, uniform, lights) in &views {
         let half_size = uniform.half_size();
         if let Some(lights) = lights
             && lights.half_size == half_size
         {
-            queue.write_buffer(&lights.draw_arguments, 0, arguments);
+            queue.write_buffer(&lights.draw_arguments, 0, arguments.as_bytes());
             continue;
         }
         let pixels = half_size.x as u64 * half_size.y as u64;
@@ -232,7 +238,7 @@ pub(crate) fn prepare_lights(
             }),
             draw_arguments: device.create_buffer_with_data(&BufferInitDescriptor {
                 label: Some("dof_draw_arguments"),
-                contents: arguments,
+                contents: arguments.as_bytes(),
                 usage: BufferUsages::STORAGE | BufferUsages::INDIRECT | BufferUsages::COPY_DST,
             }),
             half_size,

@@ -43,9 +43,10 @@ pub struct DepthOfFieldUniform {
     /// From 0 for straight sides to 1 for a circle.
     roundness: f32,
     rotation: f32,
-    /// The distance from the aperture's center to the middle of a side and to the farthest corner,
-    /// before and after rounding, for an aperture with the area of a circle of radius 1.
+    /// The distance from the aperture's center to the middle of a side, before rounding, for an
+    /// aperture with the area of a circle of radius 1.
     aperture_apothem: f32,
+    /// The distance from the aperture's center to a corner, after rounding.
     aperture_reach: f32,
     /// Whether to forget the last frames.
     reset: u32,

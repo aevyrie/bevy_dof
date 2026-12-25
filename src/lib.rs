@@ -21,8 +21,6 @@
 mod node;
 mod pipeline;
 mod resources;
-#[cfg(feature = "timing")]
-mod timing;
 mod uniform;
 
 pub use node::depth_of_field;
@@ -50,10 +48,10 @@ use uniform::DepthOfFieldUniform;
 #[derive(Default)]
 pub struct DepthOfFieldPlugin;
 
-/// Blurs what a camera isn't focused on, like a lens does.
+/// Blurs what a [`Camera3d`] isn't focused on, like a lens does.
 ///
 /// ```
-/// # use bevy::prelude::*;
+/// # use bevy::{core_pipeline::prepass::MotionVectorPrepass, prelude::*};
 /// # use bevy_dof::DepthOfField;
 /// # fn setup(mut commands: Commands) {
 /// commands.spawn((
@@ -63,12 +61,15 @@ pub struct DepthOfFieldPlugin;
 ///         aperture_f_stops: 1.4,
 ///         ..default()
 ///     },
+///     // Optional: without these two, small bright things flicker.
+///     MotionVectorPrepass,
+///     Msaa::Off,
 /// ));
 /// # }
 /// ```
 ///
 /// The amount of blur follows from the focal distance, f-number, sensor height and field of view,
-/// and matches Bevy's own depth of field with the same settings.
+/// and matches Bevy's own depth of field with the same settings, up to the largest blur of each.
 ///
 /// It runs before temporal antialiasing, motion blur and bloom.
 ///
@@ -81,10 +82,16 @@ pub struct DepthOfFieldPlugin;
 ///   its edge is guessed from what is around it.
 /// - Transparent things blur like what is behind them.
 /// - The image comes out opaque, so don't use it on a camera that is drawn over another's image.
-/// - Custom projections get no blur, and DLSS isn't supported.
+/// - Cameras that share a render target, as for split screen, also need [`Hdr`]. Without it their image
+///   is tonemapped before this blurs it, and bright things lose their discs.
+/// - Custom projections get no blur, and DLSS isn't supported. A [`sub_camera_view`] or an oblique
+///   [`near_clip_plane`] makes the amount of blur wrong.
 /// - It needs compute shaders. Without them, as on WebGL2, the plugin logs a warning and does
 ///   nothing.
 ///
+/// [`Hdr`]: bevy::camera::Hdr
+/// [`sub_camera_view`]: Camera::sub_camera_view
+/// [`near_clip_plane`]: PerspectiveProjection::near_clip_plane
 /// [`MotionVectorPrepass`]: bevy::core_pipeline::prepass::MotionVectorPrepass
 /// [`TemporalAntiAliasing`]: bevy::anti_alias::taa::TemporalAntiAliasing
 #[derive(Component, Reflect, Clone, Copy, Debug)]
@@ -92,7 +99,8 @@ pub struct DepthOfFieldPlugin;
 #[require(TonemappingPass)]
 #[doc(alias = "Bokeh")]
 pub struct DepthOfField {
-    /// The distance from the camera to what is in focus, in meters. 10 by default.
+    /// The distance from the camera to what is in focus, in meters, along the direction it looks. 10 by
+    /// default.
     pub focal_distance: f32,
     /// The [f-number]. Lower blurs more. That of [`PhysicalCameraParameters`] by default.
     ///
@@ -100,9 +108,11 @@ pub struct DepthOfField {
     pub aperture_f_stops: f32,
     /// The height of the [image sensor], in meters. That of a Super 35 sensor by default.
     ///
-    /// A larger sensor has a longer lens for the same field of view, and so blurs more. For an
-    /// orthographic camera this and the f-number only scale the blur, as such a lens isn't
-    /// physically possible.
+    /// A larger sensor has a longer lens for the same field of view, and so blurs more.
+    ///
+    /// No lens is orthographic. For such a camera, set this to half the height of its view in world
+    /// units. The f-number is then the distance from the focus at which the blur is one world unit
+    /// wide.
     ///
     /// [image sensor]: https://en.wikipedia.org/wiki/Image_sensor_format
     pub sensor_height: f32,
@@ -110,16 +120,16 @@ pub struct DepthOfField {
     /// default. Useful to limit the blur of the sky.
     pub max_depth: f32,
     /// The largest blur radius, as a fraction of the view's width. 0.025 by default, and 0.1 at most.
-    /// Larger costs more, and has more noise.
+    /// Larger costs more, and has more noise. 0 turns the effect off.
     ///
     /// Bevy's `max_circle_of_confusion_diameter` is a diameter in pixels: twice this, times the
     /// width.
     pub max_blur: f32,
     /// Samples per pixel for each of the background and the foreground, at half resolution. 48 by
-    /// default, and 256 at most. More has less noise.
+    /// default, and 256 at most. More has less noise. 0 turns the effect off.
     pub samples: u32,
-    /// Sides of the aperture, which out of focus lights take the shape of. Under 3, the default, is a
-    /// circle.
+    /// Sides of the aperture, which out of focus lights take the shape of. 0 by default. Anything under
+    /// 3 is a circle.
     pub blades: u32,
     /// How far the aperture's blades bow outward, from 0, the default, for straight sides, to 1 for a
     /// circle.
@@ -176,11 +186,15 @@ impl Plugin for DepthOfFieldPlugin {
         embedded_asset!(app, "gather.wesl");
         embedded_asset!(app, "smooth_layers.wesl");
         embedded_asset!(app, "temporal_filter.wesl");
-        app.add_systems(First, finish_reset);
+        app.add_plugins((
+            ExtractComponentPlugin::<DepthOfField>::default(),
+            UniformComponentPlugin::<DepthOfFieldUniform>::default(),
+        ))
+        .add_systems(First, finish_reset);
     }
 
     fn finish(&self, app: &mut App) {
-        let Some(render_app) = app.get_sub_app(RenderApp) else {
+        let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
             return;
         };
         if let Some(missing) = missing_support(render_app.world()) {
@@ -188,16 +202,11 @@ impl Plugin for DepthOfFieldPlugin {
             return;
         }
 
-        app.add_plugins((
-            ExtractComponentPlugin::<DepthOfField>::default(),
-            UniformComponentPlugin::<DepthOfFieldUniform>::default(),
-        ));
-        let render_app = app.sub_app_mut(RenderApp);
         render_app
             .init_gpu_resource::<SpecializedRenderPipelines<DepthOfFieldPipelines>>()
             .add_systems(
                 RenderStartup,
-                (pipeline::init_pipelines, resources::remove_old_buffers),
+                (pipeline::init_pipelines, resources::remove_lost_resources),
             )
             .add_systems(
                 Render,
@@ -224,8 +233,6 @@ impl Plugin for DepthOfFieldPlugin {
                     .before(temporal_anti_alias)
                     .in_set(Core3dSystems::EarlyPostProcess),
             );
-        #[cfg(feature = "timing")]
-        timing::install(render_app);
     }
 }
 

@@ -1,9 +1,7 @@
 //! Depth of field that the arrow keys adjust: up and down move the focus, left and right change the
 //! f-number, and Space switches between a round aperture and one of six blades.
 
-use bevy::{
-    anti_alias::taa::TemporalAntiAliasing, camera::Hdr, post_process::bloom::Bloom, prelude::*,
-};
+use bevy::{anti_alias::taa::TemporalAntiAliasing, post_process::bloom::Bloom, prelude::*};
 use bevy_dof::{DepthOfField, DepthOfFieldPlugin};
 
 fn main() {
@@ -23,14 +21,13 @@ fn setup(
     commands.spawn((
         Camera3d::default(),
         Transform::from_xyz(0.0, 1.2, 6.0).looking_at(Vec3::new(0.0, 0.7, 0.0), Vec3::Y),
-        // Shallower than most lenses, to show the effect.
+        // Shallower than any real lens, to show the effect.
         DepthOfField {
             focal_distance: 6.0,
             aperture_f_stops: 0.2,
             ..default()
         },
-        // Lights brighter than white make bright discs.
-        Hdr,
+        // This requires `Hdr`, in which lights brighter than white make bright discs.
         Bloom::NATURAL,
         // With the motion vectors that this requires, depth of field flickers less too.
         TemporalAntiAliasing::default(),

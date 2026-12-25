@@ -26,7 +26,7 @@ const DRAWN_RADII: vec2<f32> = vec2(2.0, 3.0);
 /// to the second, where all is.
 const CONTRAST: vec2<f32> = vec2(1.0, 3.0);
 
-@compute @workgroup_size(8, 8, 1)
+@compute @workgroup_size(constants::TILE_SIZE, constants::TILE_SIZE, 1)
 fn find_lights(@builtin(global_invocation_id) id: vec3<u32>) {
     let size = vec2<i32>(textureDimensions(half_image));
     let pixel = vec2<i32>(id.xy);
@@ -37,11 +37,11 @@ fn find_lights(@builtin(global_invocation_id) id: vec3<u32>) {
     var kept = center.rgb;
     let large_enough = smoothstep(DRAWN_RADII.x, DRAWN_RADII.y, abs(center.a));
     if large_enough > 0.0 {
-        // What is around it, half a blur radius away. That is further than the gather's samples are
-        // apart, so anything small enough to give noise is well inside. This doesn't count other
+        // What is around it, half a blur radius away. With the default samples or
+        // so, that is further than the gather's are apart, so anything small enough to give noise is well inside. This doesn't count other
         // bright things much, or things blurred differently unless there is nothing else.
         let apart = max(abs(center.a) * 0.5, 3.0);
-        var sum = vec4(center.rgb, 1.0) * 1e-6;
+        var sum = vec4(0.0);
         for (var i = 0; i < 8; i++) {
             let angle = f32(i) * PI / 4.0;
             let offset = vec2<i32>(round(vec2(cos(angle), sin(angle)) * apart));

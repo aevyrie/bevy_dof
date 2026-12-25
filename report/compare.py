@@ -19,18 +19,18 @@ def load(path):
     return np.frombuffer(data[8:], "<f2").reshape(height, width, 4)[..., :3].astype(np.float32)
 
 
-def shown(image, exposure=1.0):
+def shown(image):
     """Reinhard by luminance, then sRGB's gamma, approximately."""
-    image = np.maximum(image, 0) * exposure
+    image = np.maximum(image, 0)
     luminance = image @ np.array([0.2126, 0.7152, 0.0722], np.float32)
     return 255 * np.clip(image / (1 + luminance[..., None]), 0, 1) ** (1 / 2.2)
 
 
-def aces(image, exposure=1.0):
+def aces(image):
     """Bevy's `Tonemapping::AcesFitted`, then sRGB's transfer function."""
     to_rrt = np.array([[0.59719, 0.35458, 0.04823], [0.07600, 0.90834, 0.01566], [0.02840, 0.13383, 0.83777]])
     to_rgb = np.array([[1.60475, -0.53108, -0.07367], [-0.10208, 1.10813, -0.00605], [-0.00327, -0.07276, 1.07602]])
-    v = np.maximum(image, 0) * exposure @ to_rrt.T
+    v = np.maximum(image, 0) @ to_rrt.T
     v = (v * (v + 0.0245786) - 0.000090537) / (v * (0.983729 * v + 0.4329510) + 0.238081)
     v = np.clip(v @ to_rgb.T, 0, 1)
     return 255 * np.where(v <= 0.0031308, 12.92 * v, 1.055 * v ** (1 / 2.4) - 0.055)

@@ -56,7 +56,7 @@ fn blur_radius(settings: DepthOfField, depth: f32) -> f32 {
     return clamp(radius, -settings.max_radius, settings.max_radius);
 }
 
-/// Without this, one bad pixel would become a black or white disc.
+/// Without this, one infinite pixel would become a disc of them. Most GPUs turn NaN into 0 here too.
 fn finite(color: vec3<f32>) -> vec3<f32> {
     return clamp(color, vec3(0.0), vec3(MAX_COLOR));
 }

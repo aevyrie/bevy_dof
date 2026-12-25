@@ -21,7 +21,7 @@ fn light_vertex(
     @builtin(instance_index) index: u32,
 ) -> LightVertex {
     let light = lights[index];
-    let reach = abs(light.radius) * settings.aperture_reach + 1.0;
+    let reach = abs(light.radius) * settings.aperture_reach + 0.5;
     var out: LightVertex;
     out.index = index;
     out.from_center = (vec2(f32(corner & 1u), f32(corner >> 1u)) * 2.0 - 1.0) * reach;
@@ -33,6 +33,8 @@ fn light_vertex(
 struct LitLayers {
     @location(0) background: vec4<f32>,
     @location(1) foreground: vec4<f32>,
+    /// Nothing, but this is drawn in the same pass as `smooth_layers`.
+    @location(2) guessed: f32,
 }
 
 @fragment
@@ -43,7 +45,7 @@ fn draw_light(in: LightVertex) -> LitLayers {
     let distance = length(in.from_center);
     var edge = 1.0;
     // The angle isn't defined at the center.
-    if distance > 0.01 {
+    if settings.blades >= 3u && distance > 0.01 {
         // As in `gather`: up is negative on screen, and nearer than the focus the image is upside
         // down.
         let direction = select(in.from_center, -in.from_center, !beyond);
@@ -58,5 +60,5 @@ fn draw_light(in: LightVertex) -> LitLayers {
     }
     let inside = disc_coverage(reach * edge, distance) * saturate(reach);
     let color = vec4(light.color * inside / (PI * radius * radius), 0.0);
-    return LitLayers(select(vec4(0.0), color, beyond), select(color, vec4(0.0), beyond));
+    return LitLayers(select(vec4(0.0), color, beyond), select(color, vec4(0.0), beyond), 0.0);
 }

@@ -1,7 +1,7 @@
 //! Shrinks the image to half size with each pixel's blur radius in alpha, and finds the largest
 //! blur radii in each tile.
 
-import package::utils::{DepthOfField, TILE_SIZE, blur_radius, finite, full_size_pixel};
+import package::utils::{DepthOfField, TILE_SIZE, blur_radius, finite, full_size_pixel, luminance};
 
 @group(0) @binding(0) var<uniform> settings: DepthOfField;
 @group(0) @binding(1) var source: texture_2d<f32>;
@@ -32,15 +32,17 @@ fn downsample(
     }
     // Of the four pixels, keep the nearest and those blurred like it, so that a texel at an
     // object's edge isn't a mix of the object and what is behind it. The more they are blurred, the
-    // less alike they need to be: small lights would gain light by not being averaged with what is
-    // behind them.
+    // less alike they need to be.
     let nearest = min(min(blurs[0], blurs[1]), min(blurs[2], blurs[3]));
     var sum = vec4(0.0);
     for (var i = 0; i < 4; i++) {
         sum += vec4(colors[i], 1.0) * saturate(1.5 - abs(blurs[i] - nearest) / max(abs(nearest), 1.0));
     }
     if all(texel < vec2<i32>(textureDimensions(half_image))) {
-        textureStore(half_image, texel, vec4(sum.rgb / sum.a, nearest));
+        let kept = sum.rgb / sum.a;
+        // Something brighter than what is behind it would gain light by not being averaged with it.
+        let average = (colors[0] + colors[1] + colors[2] + colors[3]) / 4.0;
+        textureStore(half_image, texel, vec4(select(kept, average, luminance(kept) > luminance(average)), nearest));
     }
 
     radii[index] = nearest;
