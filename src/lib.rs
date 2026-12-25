@@ -125,7 +125,7 @@ pub struct DepthOfField {
     /// Bevy's `max_circle_of_confusion_diameter` is a diameter in pixels: twice this, times the
     /// width.
     pub max_blur: f32,
-    /// Samples per pixel for each of the background and the foreground, at half resolution. 48 by
+    /// Samples per pixel for each of the background and the foreground, at half resolution. 32 by
     /// default, and 256 at most. More has less noise. 0 turns the effect off.
     pub samples: u32,
     /// Sides of the aperture, which out of focus lights take the shape of. 0 by default. Anything under
@@ -164,7 +164,7 @@ impl Default for DepthOfField {
             sensor_height: camera.sensor_height,
             max_depth: f32::INFINITY,
             max_blur: 0.025,
-            samples: 48,
+            samples: 32,
             blades: 0,
             roundness: 0.0,
             rotation: 0.0,
