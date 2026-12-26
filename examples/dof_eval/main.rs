@@ -22,6 +22,7 @@
 //! - `DOF_TAA=1`: temporal antialiasing. The ground truth is antialiased by the average instead.
 //!   `DOF_MSAA=1`: 4x MSAA, but not in the courtyard.
 //! - `DOF_HALF=1`: this crate blurs a half size image instead of a quarter size one.
+//! - `DOF_FOV`: the vertical field of view in degrees, 20 by default.
 //! - `DOF_FSTOP`, `DOF_FOCUS`, `DOF_BLADES`, `DOF_ROTATION` (in degrees), `DOF_SAMPLES`,
 //!   `DOF_MAX_BLUR`: settings. The f-number is 1.4 by default, and the focus 4 m, or 2.6 m in the
 //!   courtyard. The ground truth has no largest blur, so it can't be compared where that is reached.
@@ -70,8 +71,7 @@ use std::{
 /// Frames rendered before the first is saved, once everything has loaded, for temporal antialiasing to
 /// settle.
 const WARM_UP: i32 = 24;
-const FOV: f32 = 20.0 * PI / 180.0;
-/// A full frame sensor: with this field of view, a 68 mm lens.
+/// A full frame sensor: with the default field of view, a 68 mm lens.
 const SENSOR_HEIGHT: f32 = 0.024;
 
 /// The image rendered to, when there is no window.
@@ -226,7 +226,7 @@ fn setup(
         Camera3d::default(),
         Hdr,
         Projection::from(PerspectiveProjection {
-            fov: FOV,
+            fov: CONFIG.fov,
             ..default()
         }),
         view_from(),
@@ -398,7 +398,7 @@ fn move_over_lens(
     let lens = CONFIG.lens;
     // As for a thin lens that has the field of view when focused at infinity, which is what both
     // implementations assume.
-    let focal_length = SENSOR_HEIGHT / (2.0 * ops::tan(FOV / 2.0));
+    let focal_length = SENSOR_HEIGHT / (2.0 * ops::tan(CONFIG.fov / 2.0));
     let radius = focal_length / (2.0 * lens.aperture_f_stops) * lens.focal_distance
         / (lens.focal_distance - focal_length);
     let point = frame.0.max(0) as u32;
@@ -415,7 +415,7 @@ fn move_over_lens(
     **transform = from.with_translation(from.transform_point(offset.extend(0.0)));
     **projection = Projection::custom(OffCenter {
         base: PerspectiveProjection {
-            fov: FOV,
+            fov: CONFIG.fov,
             aspect_ratio: size.x / size.y,
             ..default()
         },

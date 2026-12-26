@@ -11,6 +11,8 @@ pub struct Config {
     pub implementation: Impl,
     pub out: Option<String>,
     pub size: UVec2,
+    /// The vertical field of view, in radians.
+    pub fov: f32,
     pub frames: u32,
     pub lens_views: u32,
     pub orbit: bool,
@@ -51,6 +53,7 @@ impl Config {
             implementation,
             out: text("DOF_OUT"),
             size,
+            fov: setting::<f32>("DOF_FOV", 20.0).to_radians(),
             frames: setting("DOF_FRAMES", if timing { 600 } else { 1 }),
             lens_views: setting("DOF_LENS", if scene.at_night() { 2048 } else { 256 }),
             orbit: flag("DOF_ORBIT"),
