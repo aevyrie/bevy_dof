@@ -194,7 +194,8 @@ fn blurred_background(position: vec2<f32>) -> vec3<f32> {
         let at = position + vec2(f32(i & 1), f32(i >> 1)) * 2.0 - 1.0;
         smallest = min(smallest, textureGather(3, background, linear_sampler, at / size));
     }
-    if all(smallest >= vec4(layers_start(settings))) {
+    let start = layers_start(settings);
+    if all(smallest >= vec4(start)) {
         return sample_smoothly(background, position).rgb;
     }
     let last = vec2<i32>(textureDimensions(background)) - 1;
@@ -206,7 +207,7 @@ fn blurred_background(position: vec2<f32>) -> vec3<f32> {
         let s = textureLoad(background, clamp(vec2<i32>(floor(corner)) + offset, vec2(0), last), 0);
         let w = mix(1.0 - f, f, vec2<f32>(offset));
         // If none are blurred, all count.
-        sum += vec4(s.rgb, 1.0) * (w.x * w.y + 1e-3) * (smoothstep(0.0, layers_start(settings), s.a) + 1e-3);
+        sum += vec4(s.rgb, 1.0) * (w.x * w.y + 1e-3) * (smoothstep(0.5 * start, start, s.a) + 1e-3);
     }
     return sum.rgb / sum.a;
 }

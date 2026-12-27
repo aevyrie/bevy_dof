@@ -20,9 +20,10 @@ struct DrawArguments {
 @group(0) @binding(3) var<storage, read_write> draw_arguments: DrawArguments;
 @group(0) @binding(4) var<uniform> settings: DepthOfField;
 
-/// Things with a blur radius under the first of these are left to the gather, which has many samples
-/// for so few pixels, and all of a light is taken from the second. In pixels of the full size image.
-const DRAWN_RADII: vec2<f32> = vec2(1.0, 2.0);
+/// Things with a blur radius under the first of these are left to the slight blur of `composite`, and all
+/// of a light is taken from the second. In pixels of the full size image. What is left of a light would
+/// be spread over whole texels.
+const DRAWN_RADII: vec2<f32> = vec2(0.5, 1.0);
 /// How much brighter than what is around it a light is, from the first, where some of it is taken,
 /// to the second, where all is.
 const CONTRAST: vec2<f32> = vec2(1.0, 3.0);

@@ -70,6 +70,15 @@ fn draw_light(in: LightVertex) -> @location(0) vec4<f32> {
     // As wide an edge as the light itself, which is what blurring it would give.
     let coverage = saturate((reach * edge - distance) / (light.width * scale) + 0.5);
     let inside = coverage * saturate(reach) * visible;
-    // The light's color is of a texel of the smaller image, and so is the area it is spread over.
-    return vec4(light.color * inside / (PI * light.radius * light.radius), 0.0);
+    // The light's color is of a texel of the smaller image, and so is the area it is spread over: the
+    // sum of the coverage above.
+    let half_width = 0.5 * light.width;
+    let size = abs(light.radius);
+    let outer = size + half_width;
+    let area = select(
+        outer * outer * outer / (6.0 * half_width),
+        size * size + half_width * half_width / 3.0,
+        size > half_width,
+    );
+    return vec4(light.color * inside / (PI * area), 0.0);
 }
