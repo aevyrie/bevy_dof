@@ -157,26 +157,29 @@ fn wide_slight_blur(pixel: vec2<i32>, radius: f32, full_size_reach: f32) -> vec3
     return blur_average(blur);
 }
 
+fn b_spline_weights(f: vec2<f32>) -> array<vec2<f32>, 4> {
+    let g = 1.0 - f;
+    let w0 = g * g * g / 6.0;
+    let w1 = 2.0 / 3.0 - f * f * (2.0 - f) / 2.0;
+    let w3 = f * f * f / 6.0;
+    return array(w0, w1, 1.0 - w0 - w1 - w3, w3);
+}
+
 /// Blurs that are only a few texels wide look blocky with bilinear filtering. From Sigg and
 /// Hadwiger, "Fast Third-Order Texture Filtering":
 /// <https://developer.nvidia.com/gpugems/gpugems2/part-iii-high-quality-rendering/chapter-20-fast-third-order-texture-filtering>.
 fn sample_b_spline(image: texture_2d<f32>, position: vec2<f32>) -> vec4<f32> {
     let corner = floor(position - 0.5);
-    let f = position - 0.5 - corner;
-    let g = 1.0 - f;
-    let w0 = g * g * g / 6.0;
-    let w1 = 2.0 / 3.0 - f * f * (2.0 - f) / 2.0;
-    let w3 = f * f * f / 6.0;
-    let w2 = 1.0 - w0 - w1 - w3;
+    let w = b_spline_weights(position - 0.5 - corner);
     let size = vec2<f32>(textureDimensions(image));
-    let before = (corner - 0.5 + w1 / (w0 + w1)) / size;
-    let after = (corner + 1.5 + w3 / (w2 + w3)) / size;
+    let before = (corner - 0.5 + w[1] / (w[0] + w[1])) / size;
+    let after = (corner + 1.5 + w[3] / (w[2] + w[3])) / size;
     let lower_left = vec2(before.x, after.y);
-    let above = textureSampleLevel(image, linear_sampler, before, 0.0) * (w0.x + w1.x)
-        + textureSampleLevel(image, linear_sampler, vec2(after.x, before.y), 0.0) * (w2.x + w3.x);
-    let below = textureSampleLevel(image, linear_sampler, lower_left, 0.0) * (w0.x + w1.x)
-        + textureSampleLevel(image, linear_sampler, after, 0.0) * (w2.x + w3.x);
-    return above * (w0.y + w1.y) + below * (w2.y + w3.y);
+    let above = textureSampleLevel(image, linear_sampler, before, 0.0) * (w[0].x + w[1].x)
+        + textureSampleLevel(image, linear_sampler, vec2(after.x, before.y), 0.0) * (w[2].x + w[3].x);
+    let below = textureSampleLevel(image, linear_sampler, lower_left, 0.0) * (w[0].x + w[1].x)
+        + textureSampleLevel(image, linear_sampler, after, 0.0) * (w[2].x + w[3].x);
+    return above * (w[0].y + w[1].y) + below * (w[2].y + w[3].y);
 }
 
 /// Texels that are in focus would leak a sharp object's color into the blur next to it.
@@ -195,16 +198,19 @@ fn sample_background(position: vec2<f32>) -> vec3<f32> {
     if all(smallest >= vec4(start)) {
         return sample_b_spline(background, position).rgb;
     }
+    // With only the closest four texels, the blur is sharper here, and the outline of the texels
+    // around an object in focus is visible.
     let last = vec2<i32>(textureDimensions(background)) - 1;
-    let corner = position - 0.5;
-    let f = fract(corner);
+    let corner = floor(position - 0.5);
+    let w = b_spline_weights(position - 0.5 - corner);
     var sum = vec4(0.0);
-    for (var i = 0; i < 4; i++) {
-        let offset = vec2(i & 1, i >> 1);
-        let s = textureLoad(background, clamp(vec2<i32>(floor(corner)) + offset, vec2(0), last), 0);
-        let w = mix(1.0 - f, f, vec2<f32>(offset));
+    for (var i = 0; i < 16; i++) {
+        let offset = vec2(i % 4, i / 4);
+        let at = clamp(vec2<i32>(corner) + offset - 1, vec2(0), last);
+        let s = textureLoad(background, at, 0);
         // The constant keeps the sum above zero if every texel is in focus.
-        sum += vec4(s.rgb, 1.0) * w.x * w.y * (smoothstep(0.0, start, s.a) + 1e-3);
+        let weight = w[offset.x].x * w[offset.y].y * (smoothstep(0.0, start, s.a) + 1e-3);
+        sum += vec4(s.rgb, 1.0) * weight;
     }
     return sum.rgb / sum.a;
 }
