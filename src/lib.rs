@@ -3,10 +3,16 @@
 //! Add [`DepthOfFieldPlugin`] to the app, and the [`DepthOfField`] component to a camera, instead
 //! of Bevy's own component of the same name.
 //!
-//! The implementation is based on [Jimenez14] and [Abadie18].
+//! The implementation is based on:
+//!
+//! - Jorge Jimenez, [Next Generation Post Processing in Call of Duty: Advanced Warfare][Jimenez14],
+//!   SIGGRAPH 2014
+//! - Guillaume Abadie, [A Life of a Bokeh][Abadie18], SIGGRAPH 2018
+//! - Brian Karis, [High Quality Temporal Supersampling][Karis14], SIGGRAPH 2014
 //!
 //! [Jimenez14]: http://www.iryoku.com/next-generation-post-processing-in-call-of-duty-advanced-warfare
 //! [Abadie18]: https://advances.realtimerendering.com/s2018/
+//! [Karis14]: https://advances.realtimerendering.com/s2014/#_HIGH-QUALITY_TEMPORAL_SUPERSAMPLING
 
 mod node;
 mod pipeline;

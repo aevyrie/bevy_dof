@@ -1,6 +1,8 @@
 //! Blurs the downsampled image into separate background and foreground layers, as in [Jimenez14],
-//! because only the foreground spreads over sharp surfaces.
+//! because only the foreground spreads over sharp surfaces. The noise is also from there. The idea
+//! of filling in the background behind the foreground is from [Abadie18].
 //!
+//! [Abadie18]: https://advances.realtimerendering.com/s2018/
 //! [Jimenez14]: http://www.iryoku.com/next-generation-post-processing-in-call-of-duty-advanced-warfare
 
 import bevy_core_pipeline::fullscreen_vertex_shader::FullscreenVertexOutput;

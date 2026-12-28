@@ -157,7 +157,8 @@ fn wide_slight_blur(pixel: vec2<i32>, radius: f32, full_size_reach: f32) -> vec3
     return blur_average(blur);
 }
 
-/// Blurs that are only a few texels wide look blocky with bilinear filtering. From
+/// Blurs that are only a few texels wide look blocky with bilinear filtering. From Sigg and
+/// Hadwiger, "Fast Third-Order Texture Filtering":
 /// <https://developer.nvidia.com/gpugems/gpugems2/part-iii-high-quality-rendering/chapter-20-fast-third-order-texture-filtering>.
 fn sample_b_spline(image: texture_2d<f32>, position: vec2<f32>) -> vec4<f32> {
     let corner = floor(position - 0.5);

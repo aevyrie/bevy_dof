@@ -1,5 +1,10 @@
 //! Accumulates the downsampled image over multiple frames, because subpixel highlights would
 //! otherwise flicker as entire discs.
+//!
+//! Limiting the history to the colors around each pixel, and weighting by inverse brightness, are
+//! from [Karis14].
+//!
+//! [Karis14]: https://advances.realtimerendering.com/s2014/#_HIGH-QUALITY_TEMPORAL_SUPERSAMPLING
 
 import package::utils::{
     DepthOfField, LIGHT_CONTRAST, MIN_BRIGHTNESS, luminance, viewport_to_texel,
@@ -29,7 +34,9 @@ const MAX_FIREFLY_BRIGHTNESS_RATIO: f32 = 2.0;
 const LIGHT_BRIGHTNESS: vec2<f32> = vec2(4.0, 8.0);
 
 /// With bilinear filtering, each reprojection would blur the history more, and moving lights would
-/// flicker more. The corners are skipped like in
+/// flicker more. The filter is from Matt Pettineo,
+/// <https://gist.github.com/TheRealMJP/c83b8c0f46b63f3a88a5986f4fa982b1>, without the corners like
+/// in "Dynamic Temporal Antialiasing and Upsampling in Call of Duty":
 /// <https://www.activision.com/cdn/research/Dynamic_Temporal_Antialiasing_and_Upsampling_in_Call_of_Duty_v4.pdf#page=68>.
 fn sample_history_catmull_rom(uv: vec2<f32>) -> vec4<f32> {
     let size = vec2<f32>(textureDimensions(history));
@@ -95,10 +102,7 @@ fn temporal_filter(@builtin(global_invocation_id) id: vec3<u32>) {
     let max_brightness = MAX_FIREFLY_BRIGHTNESS_RATIO * max(before.a, MIN_BRIGHTNESS);
     let center_brightness = max(luminance(center.rgb), MIN_BRIGHTNESS);
     let limited = center.rgb * min(max_brightness / center_brightness, 1.0);
-    // Weighting by inverse brightness is from [Karis14]. Without it, noisy reflections of lights
-    // are visible as discs.
-    //
-    // [Karis14]: https://advances.realtimerendering.com/s2014/#_HIGH-QUALITY_TEMPORAL_SUPERSAMPLING
+    // Without weighting by inverse brightness, noisy reflections of lights are visible as discs.
     let weight = (1.0 - HISTORY_WEIGHT) / (1.0 + luminance(limited));
     let weight_before = HISTORY_WEIGHT / (1.0 + luminance(before.rgb));
     let color_average = (limited * weight + before.rgb * weight_before) / (weight + weight_before);

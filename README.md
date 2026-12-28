@@ -1,9 +1,8 @@
 # bevy_dof: depth of field for Bevy
 
 A standalone Bevy plugin for depth of field, using the techniques of current game engines: a low-resolution gather with
-separate layers for the background and the foreground. It is based on Jimenez, *Next Generation Post Processing in Call
-of Duty: Advanced Warfare* (SIGGRAPH 2014), and Abadie, *A Life of a Bokeh* (SIGGRAPH 2018). Compared to Bevy's built-in
-depth of field:
+separate layers for the background and the foreground. It is based on published work (see [Credits](#credits)). Compared
+to Bevy's built-in depth of field:
 
 - Blurry foreground objects spread over whatever is behind them, instead of being cut off at their silhouette.
 - Objects in focus don't bleed into the blurry background.
@@ -65,7 +64,7 @@ six blades and is compared to a ground truth with the same shape.
 |---|---|---|---|---|---|---|
 | `portrait` | 4.4 | 11.5 | 3.2 | 8.6 | 7.8 | 22.3 |
 | `portrait`, with TAA | 4.3 | 11.0 | 3.3 | 8.9 | 7.4 | 21.3 |
-| `night` | 5.0 | 15.5 | 3.1 | 9.6 | 11.6 | 36.3 |
+| `night` | 5.0 | 15.3 | 3.2 | 9.9 | 11.6 | 36.3 |
 
 ## Limitations
 
@@ -76,6 +75,19 @@ six blades and is compared to a ground truth with the same shape.
 - Transparent objects don't write depth, so they are blurred like whatever is behind them.
 - The output is opaque, so this can't be used on a camera that is composited over another one.
 - Custom projections, WebGL2 and DLSS aren't supported.
+
+## Credits
+
+- Jorge Jimenez, [Next Generation Post Processing in Call of Duty: Advanced
+  Warfare](http://www.iryoku.com/next-generation-post-processing-in-call-of-duty-advanced-warfare), SIGGRAPH 2014: the
+  gather, its separate layers, the dilated tiles and the noise.
+- Guillaume Abadie, [A Life of a Bokeh](https://advances.realtimerendering.com/s2018/), SIGGRAPH 2018: drawing small
+  bright lights as sprites, the full-size pass for slight blurs and filling in the background behind the foreground.
+- Brian Karis, [High Quality Temporal
+  Supersampling](https://advances.realtimerendering.com/s2014/#_HIGH-QUALITY_TEMPORAL_SUPERSAMPLING), SIGGRAPH 2014:
+  limiting the history to the colors around each pixel, and weighting by inverse brightness.
+
+The shaders credit the sources of smaller parts.
 
 ## Examples
 
