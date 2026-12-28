@@ -1,7 +1,9 @@
 //! Accumulates the downsampled image over multiple frames, because subpixel highlights would
 //! otherwise flicker as entire discs.
 
-import package::utils::{DepthOfField, LIGHT_CONTRAST, luminance, viewport_to_texel};
+import package::utils::{
+    DepthOfField, LIGHT_CONTRAST, MIN_BRIGHTNESS, luminance, viewport_to_texel,
+};
 
 @group(0) @binding(0) var<uniform> settings: DepthOfField;
 @group(0) @binding(1) var motion_vectors: texture_2d<f32>;
@@ -13,17 +15,17 @@ import package::utils::{DepthOfField, LIGHT_CONTRAST, luminance, viewport_to_tex
 @group(0) @binding(5) var filtered_image: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(6) var new_history: texture_storage_2d<rgba16float, write>;
 
-/// At 0.8, a moving camera causes about 50% more flicker.
+/// At 0.8, a moving camera causes about 50% more flicker. At 0.95, moving lights leave trails.
 const HISTORY_WEIGHT: f32 = 0.9;
 /// Without this limit, the colors of a light allow its history to remain on the background next to
 /// it, and a moving light is followed by a fainter copy of its disc. At 1.0, some copies are still
 /// visible.
 const SAME_SURFACE_RADIUS_DIFFERENCE: f32 = 0.25;
-const MIN_BRIGHTNESS: f32 = 1e-4;
-/// At 16.0, a moving camera causes about 20% more flicker.
-const MAX_FIREFLY_BRIGHTNESS_RATIO: f32 = 4.0;
+/// At 4.0, a moving camera causes about 15% more flicker. At 1.5, the error compared to a reference
+/// starts to increase.
+const MAX_FIREFLY_BRIGHTNESS_RATIO: f32 = 2.0;
 /// Contrast alone would also exclude edges between black and white surfaces from the accumulation,
-/// which then flicker.
+/// which then flicker. At four times these values, moving lights leave trails.
 const LIGHT_BRIGHTNESS: vec2<f32> = vec2(4.0, 8.0);
 
 /// With bilinear filtering, each reprojection would blur the history more, and moving lights would
@@ -90,7 +92,7 @@ fn temporal_filter(@builtin(global_invocation_id) id: vec3<u32>) {
     }
 
     let before = clamp(sample_history_catmull_rom(uv), low, high);
-    let max_brightness = MAX_FIREFLY_BRIGHTNESS_RATIO * (before.a + 0.01);
+    let max_brightness = MAX_FIREFLY_BRIGHTNESS_RATIO * max(before.a, MIN_BRIGHTNESS);
     let center_brightness = max(luminance(center.rgb), MIN_BRIGHTNESS);
     let limited = center.rgb * min(max_brightness / center_brightness, 1.0);
     // Weighting by inverse brightness is from [Karis14]. Without it, noisy reflections of lights
@@ -104,7 +106,7 @@ fn temporal_filter(@builtin(global_invocation_id) id: vec3<u32>) {
     textureStore(new_history, texel, vec4(average.rgb, max(average.a, MIN_BRIGHTNESS)));
 
     // Reprojection smears small lights, which turns their bokeh into hazy blobs.
-    let light = smoothstep(LIGHT_CONTRAST.x, LIGHT_CONTRAST.y, high.a / (low.a + 0.02))
+    let light = smoothstep(LIGHT_CONTRAST.x, LIGHT_CONTRAST.y, high.a / max(low.a, MIN_BRIGHTNESS))
         * smoothstep(LIGHT_BRIGHTNESS.x, LIGHT_BRIGHTNESS.y, high.a);
     let color = mix(average.rgb, center.rgb, light);
     textureStore(filtered_image, texel, vec4(color, center.a));

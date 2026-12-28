@@ -58,7 +58,7 @@ fn draw_light(in: LightVertex) -> @location(0) vec4<f32> {
     let full_size_distance = length(in.from_center);
     var edge = 1.0;
     // `atan2` is undefined at the center.
-    if settings.blades >= 3u && full_size_distance > 0.01 {
+    if settings.blades >= 3u && full_size_distance > 0.0 {
         let direction = select(-in.from_center, in.from_center, is_background);
         edge = aperture_edge_distance(settings, atan2(-direction.y, direction.x));
     }

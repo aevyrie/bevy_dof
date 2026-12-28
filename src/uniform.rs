@@ -19,8 +19,10 @@ use crate::{
 /// occur.
 const FAR: f32 = 1e9;
 /// As a fraction of the view's width. The loop in `dilate.wesl` grows with the square of the blur
-/// radius, so an infinite one would never finish.
+/// radius, so an infinite one would never finish. In a 1440p view at a
+/// quarter of the resolution, a round aperture at this limit makes it read 289 tiles for each tile.
 const MAX_BLUR: f32 = 0.1;
+/// Limits the cost. The error compared to a reference is already within 1% of this with 64 samples.
 const MAX_SAMPLES: u32 = 256;
 
 /// Must match `DepthOfField` in `utils.wesl`.

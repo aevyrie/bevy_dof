@@ -70,7 +70,7 @@ use std::{
 
 /// Frames rendered before the first is saved, once everything has loaded, for temporal antialiasing to
 /// settle.
-const WARM_UP: i32 = 24;
+const WARM_UP: i32 = 32;
 /// A full frame sensor: with the default field of view, a 68 mm lens.
 const SENSOR_HEIGHT: f32 = 0.024;
 
@@ -179,11 +179,17 @@ fn count_frame(
     mut frame: ResMut<Frame>,
     ready: Res<PipelinesReady>,
     mut frame_count: ResMut<FrameCount>,
+    mut antialiasing: Query<&mut TemporalAntiAliasing>,
 ) {
     if frame.0 < 0 && !ready.0.load(Ordering::Relaxed) {
         *frame = default();
     }
     frame.0 += 1;
+    // Otherwise, frames from before everything had loaded would remain in the history. The render
+    // world is behind by a few frames.
+    for mut antialiasing in &mut antialiasing {
+        antialiasing.reset = frame.0 < 8 - WARM_UP;
+    }
     // Temporal antialiasing goes by this, so that it is the same however long loading took.
     frame_count.0 = (frame.0 + WARM_UP) as u32;
 }

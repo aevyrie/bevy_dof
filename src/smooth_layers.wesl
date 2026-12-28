@@ -13,8 +13,6 @@ fn smoothing_weight(radius: f32) -> f32 {
     return smoothstep(SMOOTHING_FADE_RADII.x, SMOOTHING_FADE_RADII.y, radius);
 }
 
-/// This increases the error compared to a reference by about 13%, but without it, the edges of
-/// blurry foreground objects are visibly grainy.
 @fragment
 fn smooth_layers(in: FullscreenVertexOutput) -> Layers {
     let pixel = vec2<i32>(in.position.xy);

@@ -5,11 +5,12 @@
 
 import bevy_core_pipeline::fullscreen_vertex_shader::FullscreenVertexOutput;
 import bevy_pbr::render::utils::interleaved_gradient_noise;
-import bevy_render::maths::PI_2;
+import bevy_render::maths::{PI, PI_2};
 import package::layers::Layers;
 import package::utils::{
-    DepthOfField, GOLDEN_ANGLE, SMOOTHING_FADE_RADII, TILE_SIZE, aperture_edge_distance,
-    disc_coverage, foreground_layer_weight, foreground_only_weight, min_layer_radius,
+    DepthOfField, GOLDEN_ANGLE, MIN_BILINEAR_RADIUS, SMOOTHING_FADE_RADII, TILE_SIZE,
+    aperture_edge_distance, disc_coverage, foreground_layer_weight, foreground_only_weight,
+    min_layer_radius,
 };
 
 @group(0) @binding(0) var<uniform> settings: DepthOfField;
@@ -22,12 +23,15 @@ fn load_clamped(position: vec2<f32>) -> vec4<f32> {
 }
 
 fn nearest_object_weight(blur_radius: f32, largest: f32) -> f32 {
+    // Values from 0.45 to 0.8 look the same. At 0.3, the error compared to a reference is 2%
+    // higher.
     return step(0.6 * largest, blur_radius);
 }
 
-/// Small blurs cover too few pixels to need all of the samples.
+/// One sample for each pixel that the blur covers, plus 8. With 1 instead of 8, the error compared
+/// to a reference is 5% higher at f/4.
 fn sample_count(radius: f32) -> u32 {
-    return min(settings.samples, u32(8.0 + 3.0 * radius * radius));
+    return min(settings.samples, u32(8.0 + PI * radius * radius));
 }
 
 fn guess_background(position: vec2<f32>, object_radius: f32, noise: f32) -> vec3<f32> {
@@ -40,23 +44,24 @@ fn guess_background(position: vec2<f32>, object_radius: f32, noise: f32) -> vec3
         let distance = (f32(i) + noise) / f32(samples) * object_radius;
         let offset = vec2(cos(angle), sin(angle)) * distance;
         let s = load_clamped(position + offset);
-        // Without the falloff, the guess isn't continuous at the silhouette. The factor of
-        // `distance` compensates for the density of the samples, which is higher close to the
-        // center.
-        let falloff = 2.0 + distance * distance;
+        // Without the falloff, the guess isn't continuous at the silhouette. Without its square,
+        // the error compared to a reference is up to 4% higher. The factor of `distance`
+        // compensates for the density of the samples, which is higher close to the center.
+        let falloff = max(distance * distance, 1e-3);
         let weight = distance / (falloff * falloff);
         sum += vec4(s.rgb, 1.0) * weight * (1.0 - nearest_object_weight(-s.a, object_radius));
     }
     return sum.rgb / sum.a;
 }
 
-/// Without accounting for the blur from resampling, small blurs are noticeably too wide. This is
-/// four times its variance: 1/12 for the box filter in `downsample`, and 1/3 for the cubic B-spline
-/// in `composite`. A disc has a variance of a quarter of its squared radius.
-const RESAMPLING_BLUR: f32 = 4.0 * (1.0 / 12.0 + 1.0 / 3.0);
+const BILINEAR_VARIANCE: f32 = 1.0 / 6.0;
+const B_SPLINE_VARIANCE: f32 = 1.0 / 3.0;
 
-fn without_resampling(radius: f32) -> f32 {
-    return sqrt(max(radius * radius - RESAMPLING_BLUR, 0.0));
+/// Without accounting for the blur from the box filter in `downsample`, which has a variance of
+/// 1/12, and from the upsampling in `composite`, small blurs are noticeably too wide. A disc has a
+/// variance of a quarter of its squared radius.
+fn without_resampling(radius: f32, upsampling_variance: f32) -> f32 {
+    return sqrt(max(radius * radius - 4.0 * (1.0 / 12.0 + upsampling_variance), 0.0));
 }
 
 struct AperturePoint {
@@ -74,16 +79,19 @@ fn aperture_point(i: u32, samples: u32, noise: f32) -> AperturePoint {
 }
 
 fn gather_background(position: vec2<f32>, center: vec4<f32>, noise: f32) -> vec3<f32> {
-    var sum = vec4(center.rgb, 1.0) / max(center.a * center.a, 0.5);
+    var sum = vec4(center.rgb, 1.0) / (center.a * center.a);
     let samples = sample_count(center.a);
-    let reach = without_resampling(center.a);
+    let is_bilinear = center.a >= MIN_BILINEAR_RADIUS;
+    let upsampling_variance = select(B_SPLINE_VARIANCE, BILINEAR_VARIANCE, is_bilinear);
+    let reach = without_resampling(center.a, upsampling_variance);
     for (var i = 0u; i < samples; i++) {
         let point = aperture_point(i, samples, noise);
         // The bokeh is flipped in front of the focal plane, so this has the opposite sign in
         // `gather_foreground`.
         let s = load_clamped(position - point.offset * reach);
-        let radius = without_resampling(max(s.a, 0.0));
-        let disc_area = max(radius * radius, 0.5);
+        let radius = without_resampling(max(s.a, 0.0), upsampling_variance);
+        // Smaller discs still cover a whole pixel.
+        let disc_area = max(radius * radius, 1.0);
         let weight = disc_coverage(radius, point.along * reach) / disc_area;
         sum += vec4(s.rgb, 1.0) * weight * (1.0 - foreground_layer_weight(settings, s.a));
     }
@@ -100,13 +108,14 @@ struct Foreground {
 fn gather_foreground(position: vec2<f32>, largest: f32, noise: f32) -> Foreground {
     // Without the 0.5, large uniform foreground objects don't reach full coverage, because of the
     // soft edge of `disc_coverage`, and what is behind them shows through.
-    let reach = without_resampling(largest) + 0.5;
+    let reach = without_resampling(largest, B_SPLINE_VARIANCE) + 0.5;
     var out: Foreground;
     let samples = sample_count(reach);
     for (var i = 0u; i < samples; i++) {
         let point = aperture_point(i, samples, noise);
         let s = load_clamped(position + point.offset * reach);
-        let radius = max(without_resampling(max(-s.a, 0.0)), 0.5);
+        // With a minimum of 1.0, the error compared to a reference is 2% higher.
+        let radius = max(without_resampling(max(-s.a, 0.0), B_SPLINE_VARIANCE), 0.5);
         let coverage = disc_coverage(radius, point.along * reach)
             * foreground_layer_weight(settings, s.a);
         let scatter_weight = reach * reach / (radius * radius * f32(samples));
@@ -127,6 +136,8 @@ fn gather_foreground(position: vec2<f32>, largest: f32, noise: f32) -> Foregroun
 /// silhouette.
 fn guessed_share_outside(nearest: f32, blur_radius: f32, largest_foreground: f32) -> f32 {
     let covered = nearest * (1.0 - nearest_object_weight(-blur_radius, largest_foreground));
+    // With 0.7 instead of 0.4, the line is still visible. With 0.2, the error compared to a
+    // reference is 2% higher.
     return smoothstep(0.0, 0.4, covered);
 }
 
@@ -147,10 +158,10 @@ fn gather(in: FullscreenVertexOutput) -> Layers {
         let outside = guessed_share_outside(foreground.nearest.a, center.a, largest_foreground);
         out.guessed = max(outside, foreground_only_weight(settings, center.a));
         if out.guessed > 0.0 {
-            let object_radius = max(mix(-center.a, largest_foreground, outside), 1.0);
+            let object_radius = mix(max(-center.a, 0.0), largest_foreground, outside);
             let guess = guess_background(in.position.xy, object_radius, noise);
             // Otherwise, `smooth_layers` skips the guess, which is visibly grainy.
-            let min_radius = out.guessed * SMOOTHING_FADE_RADII.y;
+            let min_radius = mix(SMOOTHING_FADE_RADII.x, SMOOTHING_FADE_RADII.y, out.guessed);
             out.background = vec4(guess, max(out.background.a, min_radius));
         }
     }

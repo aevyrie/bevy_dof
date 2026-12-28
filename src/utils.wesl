@@ -28,21 +28,30 @@ const GOLDEN_ANGLE: f32 = 2.39996323;
 const MAX_HALF_FLOAT: f32 = 65504.0;
 /// Smaller blurs stay within a single pixel.
 const MIN_FULL_SIZE_RADIUS: f32 = 0.5;
+/// Prevents divisions by zero. `temporal_filter` also stores it instead of 0.0, which means that
+/// there is no history.
+const MIN_BRIGHTNESS: f32 = 1e-4;
 /// The sky has a depth of 0.0, which would divide by zero in a perspective view.
 const MIN_DEPTH: f32 = 1e-9;
 
-/// At a quarter of the resolution, half of this radius doubles the error compared to a reference at
-/// f/4, because surfaces that are almost in focus become too blurry.
+/// At 1.5 full-size pixels, the error compared to a reference is 58% higher at f/4, because
+/// surfaces that are almost in focus become too blurry. At 3.0, it is 5% higher.
 fn min_layer_radius(settings: DepthOfField) -> f32 {
     let full_size_pixels = 2.0;
     return full_size_pixels / f32(settings.downsampling);
 }
 
 /// The brightness of a light relative to its surroundings. Lower values also extract the detail of
-/// ordinary surfaces, which increases the error compared to a reference by 1%.
+/// ordinary surfaces, which increases the error compared to a reference by up to 3%. At twice these
+/// values, lights flicker 20% more.
 const LIGHT_CONTRAST: vec2<f32> = vec2(4.0, 8.0);
-/// Smoothing would visibly widen smaller blurs.
-const SMOOTHING_FADE_RADII: vec2<f32> = vec2(1.0, 4.0);
+/// The radius from which `composite` upsamples the background with bilinear filtering, which takes
+/// one sample instead of the four of `sample_b_spline`. At 1.0, edges are visibly jagged.
+const MIN_BILINEAR_RADIUS: f32 = 2.0;
+/// If this starts at 1.0, small blurs lose contrast, which increases the error compared to a
+/// reference by 11%. A fade from 4.0 to 8.0 leaves visible grain, and one from 2.0 to 8.0 increases
+/// the error by 2%.
+const SMOOTHING_FADE_RADII: vec2<f32> = vec2(2.0, 4.0);
 
 fn viewport_to_texel(settings: DepthOfField, pixel: vec2<i32>) -> vec2<i32> {
     let viewport = vec4<i32>(settings.viewport);

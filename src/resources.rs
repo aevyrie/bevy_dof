@@ -15,14 +15,18 @@ use bevy::{
 
 use crate::{pipeline::CompositePipelineIds, uniform::DepthOfFieldUniform};
 
-/// In pixels of the downsampled image.
+/// In pixels of the downsampled image. With tiles of half this size, `dilate.wesl` would read 16
+/// times as many of them. Larger tiles would extend the slow part of `gather.wesl` to more pixels
+/// that no foreground blur reaches.
 pub(crate) const TILE_SIZE: u32 = 8;
 pub(crate) const FORMAT: TextureFormat = TextureFormat::Rgba16Float;
 pub(crate) const GUESSED_FORMAT: TextureFormat = TextureFormat::R8Unorm;
 
 /// Must match `Light` in `light.wesl`.
 const LIGHT_SIZE: u64 = 32;
-/// If the buffer is full, the lights that are left out change every frame, which flickers.
+/// If the buffer is full, the lights that are left out change every frame, which flickers. With 128
+/// pixels per light, a street with strings of lights fills the buffer. With 8, it takes half as
+/// much memory as the downsampled image.
 const PIXELS_PER_LIGHT: u64 = 8;
 
 #[derive(Component)]

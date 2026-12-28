@@ -175,7 +175,10 @@ impl Default for DepthOfField {
             aperture_f_stops: camera.aperture_f_stops,
             sensor_height: camera.sensor_height,
             max_depth: f32::INFINITY,
+            // Matches Bevy's default of 64 pixels in diameter for a view that is 1280 pixels wide.
             max_blur: 0.025,
+            // At a quarter of the resolution, 16 samples look the same. At half, they increase the
+            // error compared to a reference by 4%, and 64 reduce it by less than 1%.
             samples: 32,
             blades: 0,
             roundness: 0.0,
