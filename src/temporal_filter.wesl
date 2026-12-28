@@ -15,6 +15,10 @@ import package::utils::{DepthOfField, LIGHT_CONTRAST, luminance, viewport_to_tex
 
 /// At 0.8, a moving camera causes about 50% more flicker.
 const HISTORY_WEIGHT: f32 = 0.9;
+/// Without this limit, the colors of a light allow its history to remain on the background next to
+/// it, and a moving light is followed by a fainter copy of its disc. At 1.0, some copies are still
+/// visible.
+const SAME_SURFACE_RADIUS_DIFFERENCE: f32 = 0.25;
 const MIN_BRIGHTNESS: f32 = 1e-4;
 /// At 16.0, a moving camera causes about 20% more flicker.
 const MAX_FIREFLY_BRIGHTNESS_RATIO: f32 = 4.0;
@@ -64,8 +68,12 @@ fn temporal_filter(@builtin(global_invocation_id) id: vec3<u32>) {
             let s = textureLoad(downsampled_image, at, 0);
             let bright = luminance(s.rgb);
             brightness += bright / 9.0;
-            low = min(low, vec4(s.rgb, bright));
-            high = max(high, vec4(s.rgb, bright));
+            low.a = min(low.a, bright);
+            high.a = max(high.a, bright);
+            if abs(s.a - center.a) < SAME_SURFACE_RADIUS_DIFFERENCE {
+                low = vec4(min(low.rgb, s.rgb), low.a);
+                high = vec4(max(high.rgb, s.rgb), high.a);
+            }
         }
     }
 
