@@ -1,99 +1,89 @@
-//! Takes small bright things out of the image, for `draw_lights` to draw as images of the aperture.
-//! The gather's few samples would hit them in some pixels and miss them in others.
+//! Extracts small bright lights from the image to draw them as sprites, as in [Abadie18], because
+//! `gather` hits them in some pixels and misses them in others.
+//!
+//! [Abadie18]: https://advances.realtimerendering.com/s2018/
 
 import bevy_render::maths::PI;
-import package::utils::{DepthOfField, in_foreground, luminance};
+import package::utils::{DepthOfField, LIGHT_CONTRAST, MIN_FULL_SIZE_RADIUS, luminance};
 import package::light::Light;
 
-/// The arguments of the draw of the lights.
+/// Must match `DrawIndirectArgs` in wgpu.
 struct DrawArguments {
     vertex_count: u32,
-    /// How many lights there are.
     instance_count: atomic<u32>,
     first_vertex: u32,
     first_instance: u32,
 }
 
-@group(0) @binding(0) var small_image: texture_2d<f32>;
+@group(0) @binding(0) var downsampled_image: texture_2d<f32>;
 @group(0) @binding(1) var image_without_lights: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(2) var<storage, read_write> lights: array<Light>;
 @group(0) @binding(3) var<storage, read_write> draw_arguments: DrawArguments;
 @group(0) @binding(4) var<uniform> settings: DepthOfField;
 
-/// Things with a blur radius under the first of these are left to the slight blur of `composite`, and all
-/// of a light is taken from the second. In pixels of the full size image. What is left of a light would
-/// be spread over whole texels.
-const DRAWN_RADII: vec2<f32> = vec2(0.5, 1.0);
-/// How much brighter than what is around it a light is, from the first, where some of it is taken,
-/// to the second, where all is.
-const CONTRAST: vec2<f32> = vec2(1.0, 3.0);
-/// How bright a disc is, from the first, where some of it is drawn, to the second, where all is.
-const VISIBLE: vec2<f32> = vec2(0.01, 0.03);
+/// The noise of fainter discs isn't visible, but in a daylight scene, there are enough of them to
+/// cover the screen more than once, which takes 0.18 ms at 1440p on an Apple M5.
+const VISIBLE_DISC_BRIGHTNESS: vec2<f32> = vec2(0.01, 0.03);
 
-/// The middle of the light that this pixel has a part of, and how wide it is. Drawn at the pixels' own
-/// centers instead, the parts of one light would be discs beside each other, and the faint ones would
-/// show past its edge.
-fn light_extent(pixel: vec2<i32>, size: vec2<i32>, center: vec4<f32>, around: vec3<f32>) -> vec3<f32> {
+struct LightExtent {
+    center: vec2<f32>,
+    width: f32,
+}
+
+/// Each pixel of a light draws its own disc. Without a shared center, these are offset from each
+/// other, and their edges are visible as rings.
+fn light_extent(pixel: vec2<i32>, size: vec2<i32>, around: vec3<f32>) -> LightExtent {
     var sum = vec4(0.0);
     for (var i = 0; i < 9; i++) {
         let offset = vec2(i % 3, i / 3) - 1;
-        let s = textureLoad(small_image, clamp(pixel + offset, vec2(0), size - 1), 0);
-        let alike = saturate(1.5 - abs(s.a - center.a) / abs(center.a));
-        let weight = luminance(max(s.rgb - around, vec3(0.0))) * alike;
+        let s = textureLoad(downsampled_image, clamp(pixel + offset, vec2(0), size - 1), 0);
+        let weight = luminance(max(s.rgb - around, vec3(0.0)));
         let at = vec2<f32>(offset);
         sum += vec4(at, dot(at, at), 1.0) * weight;
     }
     sum /= sum.w;
-    // Something evenly bright across this width would be spread as much, on average of x and y.
+    // The variance of a uniform square, summed over both axes, is a sixth of its squared width.
     let width = max(sqrt(6.0 * max(sum.z - dot(sum.xy, sum.xy), 0.0)), 0.5);
-    return vec3(vec2<f32>(pixel) + 0.5 + sum.xy, width);
+    return LightExtent(vec2<f32>(pixel) + 0.5 + sum.xy, width);
 }
 
 @compute @workgroup_size(constants::TILE_SIZE, constants::TILE_SIZE, 1)
 fn find_lights(@builtin(global_invocation_id) id: vec3<u32>) {
-    let size = vec2<i32>(textureDimensions(small_image));
+    let size = vec2<i32>(textureDimensions(downsampled_image));
     let pixel = vec2<i32>(id.xy);
     if any(pixel >= size) {
         return;
     }
-    let center = textureLoad(small_image, pixel, 0);
+    let center = textureLoad(downsampled_image, pixel, 0);
     var kept = center.rgb;
-    let large_enough = smoothstep(DRAWN_RADII.x, DRAWN_RADII.y, abs(center.a) * f32(settings.scale));
-    if large_enough > 0.0 {
-        // What is around it, half a blur radius away. With 32 samples the gather's are about a
-        // third of a radius apart, so anything small enough to give noise is well inside. This
-        // doesn't count other bright things much, or things blurred differently unless there is
-        // nothing else.
-        let apart = max(abs(center.a) * 0.5, 3.0);
+    // This starts below `min_layer_radius`, because lights that remain in the downsampled image are
+    // upsampled into visible squares.
+    if abs(center.a) * f32(settings.downsampling) > MIN_FULL_SIZE_RADIUS {
+        // At least 3 pixels, to stay outside of the light itself.
+        let ring_radius = max(abs(center.a), 3.0);
         var sum = vec4(0.0);
         for (var i = 0; i < 8; i++) {
             let angle = f32(i) * PI / 4.0;
-            let offset = vec2<i32>(round(vec2(cos(angle), sin(angle)) * apart));
-            let s = textureLoad(small_image, clamp(pixel + offset, vec2(0), size - 1), 0);
-            let alike = saturate(1.5 - abs(s.a - center.a) / abs(center.a)) + 0.05;
+            let offset = vec2<i32>(round(vec2(cos(angle), sin(angle)) * ring_radius));
+            let s = textureLoad(downsampled_image, clamp(pixel + offset, vec2(0), size - 1), 0);
             let bright = luminance(s.rgb);
-            sum += vec4(s.rgb, 1.0) * alike / (1.0 + bright * bright);
+            // Other lights on the ring would hide this one.
+            sum += vec4(s.rgb, 1.0) / (1.0 + bright * bright);
         }
         let around = sum.rgb / sum.a;
         let excess = max(center.rgb - around, vec3(0.0));
         let contrast = luminance(excess) / (luminance(around) + 0.02);
-        var share = large_enough * smoothstep(CONTRAST.x, CONTRAST.y, contrast);
-        // A disc this faint has no edge to see, so leave it to the gather, which costs less.
-        let disc = luminance(excess) * share / (PI * center.a * center.a);
-        share *= smoothstep(VISIBLE.x, VISIBLE.y, disc);
+        var share = smoothstep(LIGHT_CONTRAST.x, LIGHT_CONTRAST.y, contrast);
+        let disc_brightness = luminance(excess) * share / (PI * center.a * center.a);
+        share *= smoothstep(VISIBLE_DISC_BRIGHTNESS.x, VISIBLE_DISC_BRIGHTNESS.y, disc_brightness);
         if share > 0.0 {
             let index = atomicAdd(&draw_arguments.instance_count, 1u);
             if index < arrayLength(&lights) {
-                var light = excess * share;
+                let light = excess * share;
                 kept -= light;
-                if center.a < 0.0 {
-                    // The rest is in the slight blur of `composite`.
-                    light *= in_foreground(settings, center.a);
-                }
-                let extent = light_extent(pixel, size, center, around);
-                lights[index] = Light(light, center.a, extent.xy, extent.z);
+                let extent = light_extent(pixel, size, around);
+                lights[index] = Light(light, center.a, extent.center, extent.width);
             } else {
-                // No room: leave it to the gather.
                 atomicSub(&draw_arguments.instance_count, 1u);
             }
         }

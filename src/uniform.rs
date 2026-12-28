@@ -15,71 +15,61 @@ use crate::{
     resources::{DepthOfFieldHistory, DepthOfFieldLights, DepthOfFieldTextures, TILE_SIZE},
 };
 
-/// A distance far enough to be infinity, which not every platform can give a shader.
+/// Replaces infinite distances, because WGSL implementations may assume that infinity doesn't
+/// occur.
 const FAR: f32 = 1e9;
-/// Limits on [`DepthOfField::max_blur`] and [`DepthOfField::samples`], as with much more the GPU can
-/// take so long that the system resets it.
+/// As a fraction of the view's width. The loop in `dilate.wesl` grows with the square of the blur
+/// radius, so an infinite one would never finish.
 const MAX_BLUR: f32 = 0.1;
 const MAX_SAMPLES: u32 = 256;
 
-/// [`DepthOfField`] on the GPU. Must match `DepthOfField` in `utils.wesl`.
+/// Must match `DepthOfField` in `utils.wesl`.
 #[derive(Component, ShaderType, Clone, Copy, Debug)]
 pub struct DepthOfFieldUniform {
-    /// The clip matrix's elements that turn depth into a distance: `z_axis.z`, `w_axis.z`,
-    /// `z_axis.w` and `w_axis.w`.
+    /// The elements of the projection matrix needed to convert depth to a distance: `z_axis.z`,
+    /// `w_axis.z`, `z_axis.w` and `w_axis.w`.
     depth_from_view: Vec4,
-    /// Where the camera's viewport starts, and its size, in pixels.
+    /// The position (xy) and size (zw), in pixels.
     pub(crate) viewport: UVec4,
     focal_distance: f32,
-    /// What a distance from the focus is multiplied by for a blur radius in pixels of the small
-    /// image. In a perspective view, that is then multiplied by the focal distance over the distance.
+    /// In pixels of the downsampled image per world unit. The derivation is in `blur_radius` in
+    /// `utils.wesl`.
     blur_scale: f32,
     max_depth: f32,
-    /// The largest blur radius, in pixels of the small image.
+    /// In pixels of the downsampled image.
     max_radius: f32,
     samples: u32,
-    /// Sides of the aperture. Under 3 is a circle.
     blades: u32,
-    /// From 0 for straight sides to 1 for a circle.
     roundness: f32,
     rotation: f32,
-    /// The distance from the aperture's center to the middle of a side, before rounding, for an
-    /// aperture with the area of a circle of radius 1.
+    /// The distance to the middle of a side before rounding, relative to a circle with the same
+    /// area.
     aperture_apothem: f32,
-    /// The distance from the aperture's center to a corner, after rounding.
+    /// The distance to a corner after rounding, relative to a circle with the same area.
     aperture_reach: f32,
-    /// Whether to forget the last frames.
     reset: u32,
-    /// Pixels of the full size image in each pixel of the shrunk one, to each side.
-    scale: u32,
+    downsampling: u32,
 }
 
-/// Like [`f32::clamp`], but NaN becomes `low`.
-fn clamp(value: f32, low: f32, high: f32) -> f32 {
-    if value.is_nan() {
-        low
-    } else {
-        value.clamp(low, high)
-    }
+fn clamp_nan_to_low(value: f32, low: f32, high: f32) -> f32 {
+    value.max(low).min(high)
 }
 
 impl DepthOfFieldUniform {
-    /// `None` if there is nothing to draw.
     fn new(settings: &DepthOfField, projection: &Projection, viewport: URect) -> Option<Self> {
         let size = viewport.size();
         let samples = settings.samples.min(MAX_SAMPLES);
-        let max_blur = clamp(settings.max_blur, 0.0, MAX_BLUR);
+        let max_blur = clamp_nan_to_low(settings.max_blur, 0.0, MAX_BLUR);
         if size.x == 0 || size.y == 0 || samples == 0 || max_blur == 0.0 {
             return None;
         }
 
-        let scale = match settings.resolution {
+        let downsampling = match settings.resolution {
             DepthOfFieldResolution::Half => 2,
             DepthOfFieldResolution::Quarter => 4,
         };
-        let focal_distance = clamp(settings.focal_distance, f32::EPSILON, FAR);
-        // The height of the view at the focal distance.
-        let view_height = match projection {
+        let focal_distance = clamp_nan_to_low(settings.focal_distance, f32::EPSILON, FAR);
+        let view_height_at_focus = match projection {
             Projection::Perspective(p) => 2.0 * focal_distance * ops::tan(0.5 * p.fov),
             Projection::Orthographic(o) => o.area.height(),
             Projection::Custom(_) => {
@@ -89,13 +79,16 @@ impl DepthOfFieldUniform {
                 return None;
             }
         };
-        let sensor_height = clamp(settings.sensor_height, 0.0, FAR);
-        // As in Bevy's, kept finite when focused within the focal length.
-        let blur_scale = sensor_height
-            / (settings.aperture_f_stops * view_height * (view_height - sensor_height))
+        let sensor_height = clamp_nan_to_low(settings.sensor_height, 0.0, FAR);
+        // The product isn't positive if the view's height at the focal plane is at or below the
+        // sensor height.
+        let relative_diameter_per_unit = sensor_height
+            / (settings.aperture_f_stops
+                * view_height_at_focus
+                * (view_height_at_focus - sensor_height))
                 .max(f32::EPSILON);
 
-        let roundness = clamp(settings.roundness, 0.0, 1.0);
+        let roundness = clamp_nan_to_low(settings.roundness, 0.0, 1.0);
         let (aperture_apothem, aperture_reach) = if settings.blades < 3 {
             (1.0, 1.0)
         } else {
@@ -105,6 +98,7 @@ impl DepthOfFieldUniform {
             (apothem, corner.lerp(1.0, roundness))
         };
 
+        let downsampled_height = size.y as f32 / downsampling as f32;
         let clip_from_view = projection.get_clip_from_view();
         Some(Self {
             depth_from_view: Vec4::new(
@@ -115,11 +109,9 @@ impl DepthOfFieldUniform {
             ),
             viewport: UVec4::new(viewport.min.x, viewport.min.y, size.x, size.y),
             focal_distance,
-            // From a diameter as a fraction of the view's height: half for the radius, in
-            // pixels of the small image.
-            blur_scale: blur_scale * size.y as f32 * 0.5 / scale as f32,
-            max_depth: clamp(settings.max_depth, f32::EPSILON, FAR),
-            max_radius: max_blur * size.x as f32 / scale as f32,
+            blur_scale: 0.5 * relative_diameter_per_unit * downsampled_height,
+            max_depth: clamp_nan_to_low(settings.max_depth, f32::EPSILON, FAR),
+            max_radius: max_blur * size.x as f32 / downsampling as f32,
             samples,
             blades: settings.blades,
             roundness,
@@ -131,23 +123,16 @@ impl DepthOfFieldUniform {
             aperture_apothem,
             aperture_reach,
             reset: settings.reset as u32,
-            scale,
+            downsampling,
         })
     }
 
-    /// The size of the small image, which covers the viewport.
-    pub(crate) fn small_size(&self) -> UVec2 {
-        self.viewport.zw().map(|n| n.div_ceil(self.scale))
+    pub(crate) fn downsampled_size(&self) -> UVec2 {
+        self.viewport.zw().map(|n| n.div_ceil(self.downsampling))
     }
 
-    /// The size of the coarse image, which covers the small one.
-    pub(crate) fn coarse_size(&self) -> UVec2 {
-        self.small_size().map(|n| n.div_ceil(2))
-    }
-
-    /// The size of the small image in tiles.
     pub(crate) fn tile_count(&self) -> UVec2 {
-        self.small_size().map(|n| n.div_ceil(TILE_SIZE))
+        self.downsampled_size().map(|n| n.div_ceil(TILE_SIZE))
     }
 }
 
@@ -188,6 +173,11 @@ mod tests {
 
     fn uniform(settings: DepthOfField) -> Option<DepthOfFieldUniform> {
         DepthOfFieldUniform::new(&settings, &Projection::default(), VIEWPORT)
+    }
+
+    /// Must match `blur_radius` in `utils.wesl`.
+    fn perspective_blur_radius(u: &DepthOfFieldUniform, distance: f32) -> f32 {
+        u.blur_scale * (distance - u.focal_distance) * u.focal_distance / distance
     }
 
     #[test]
@@ -238,9 +228,7 @@ mod tests {
                     u.max_radius,
                     u.roundness,
                     u.rotation,
-                    // The radius of something far away, in a perspective view.
-                    u.blur_scale * (u.max_depth - u.focal_distance) * u.focal_distance
-                        / u.max_depth,
+                    perspective_blur_radius(&u, u.max_depth),
                 ] {
                     assert!(value.is_finite(), "{settings:?} gives {u:?}");
                 }
@@ -262,34 +250,34 @@ mod tests {
         let projection = Projection::from(PerspectiveProjection { fov, ..default() });
         let u = DepthOfFieldUniform::new(&settings, &projection, VIEWPORT).unwrap();
 
-        // The field of view is that of the lens when focused at infinity.
         let focal_length = 0.5 * sensor_height / ops::tan(0.5 * fov);
         let on_sensor = focal_length / f_stops * focal_length / (focus - focal_length)
             * (distance - focus)
             / distance;
-        // The radius in the small image, as `blur_radius` in `utils.wesl` has it.
-        let expected = on_sensor / sensor_height * 720.0 / 4.0;
-        let radius = u.blur_scale * (distance - focus) * focus / distance;
+        let expected =
+            on_sensor / sensor_height * VIEWPORT.height() as f32 / 2.0 / u.downsampling as f32;
+        let radius = perspective_blur_radius(&u, distance);
         assert!((radius / expected - 1.0).abs() < 1e-4);
     }
 
     #[test]
     fn orthographic_blur_is_as_documented() {
+        let view_height = 6.0;
+        let distance_from_focus = 2.0;
         let settings = DepthOfField {
-            aperture_f_stops: 2.0,
-            // Half the view's height.
-            sensor_height: 3.0,
+            aperture_f_stops: distance_from_focus,
+            sensor_height: 0.5 * view_height,
             resolution: DepthOfFieldResolution::Half,
             ..default()
         };
         let projection = Projection::from(OrthographicProjection {
-            area: Rect::new(-4.0, -3.0, 4.0, 3.0),
+            area: Rect::new(-4.0, -0.5 * view_height, 4.0, 0.5 * view_height),
             ..OrthographicProjection::default_3d()
         });
         let u = DepthOfFieldUniform::new(&settings, &projection, VIEWPORT).unwrap();
-        // 2 units from the focus, the blur is 1 of the view's 6 units wide.
-        let radius = u.blur_scale * 2.0;
-        assert!((radius - 720.0 / 6.0 / 4.0).abs() < 1e-3);
+        let radius = u.blur_scale * distance_from_focus;
+        let one_unit = VIEWPORT.height() as f32 / view_height / u.downsampling as f32;
+        assert!((2.0 * radius - one_unit).abs() < 1e-3);
     }
 
     #[test]
@@ -318,7 +306,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(u.samples, MAX_SAMPLES);
-        assert_eq!(u.max_radius, MAX_BLUR * 1280.0 / u.scale as f32);
+        assert_eq!(u.max_radius, MAX_BLUR * 1280.0 / u.downsampling as f32);
     }
 
     #[test]
@@ -362,7 +350,7 @@ mod tests {
     }
 
     #[test]
-    fn small_size_covers_odd_viewports() {
+    fn downsampled_size_covers_odd_viewports() {
         let viewport = URect::new(0, 0, 1281, 1);
         for (resolution, width) in [
             (DepthOfFieldResolution::Half, 641),
@@ -373,7 +361,7 @@ mod tests {
                 ..default()
             };
             let u = DepthOfFieldUniform::new(&settings, &Projection::default(), viewport).unwrap();
-            assert_eq!(u.small_size(), UVec2::new(width, 1));
+            assert_eq!(u.downsampled_size(), UVec2::new(width, 1));
         }
     }
 }

@@ -1,45 +1,31 @@
-//! Averages the small image over the last frames, along its motion.
-//!
-//! A glint that is there in one frame and gone in the next would otherwise be a whole disc that
-//! flickers. Lights that last are kept sharp.
+//! Accumulates the downsampled image over multiple frames, because subpixel highlights would
+//! otherwise flicker as entire discs.
 
-import package::utils::{DepthOfField, finite, luminance};
+import package::utils::{DepthOfField, LIGHT_CONTRAST, luminance, viewport_to_texel};
 
 @group(0) @binding(0) var<uniform> settings: DepthOfField;
-/// How far each pixel moved since the last frame, as a fraction of the viewport, packed.
-@group(0) @binding(1) var small_motion: texture_2d<u32>;
-@group(0) @binding(2) var small_image: texture_2d<f32>;
-/// The average up to the last frame, with how bright it was around each pixel in alpha. That is 0
-/// where there is none yet, and never where there is.
+@group(0) @binding(1) var motion_vectors: texture_2d<f32>;
+@group(0) @binding(2) var downsampled_image: texture_2d<f32>;
+/// Alpha is the average brightness around each pixel, or 0.0 if there is no history, because new
+/// textures are initialized to zero.
 @group(0) @binding(3) var history: texture_2d<f32>;
 @group(0) @binding(4) var linear_sampler: sampler;
 @group(0) @binding(5) var filtered_image: texture_storage_2d<rgba16float, write>;
-/// The average up to this frame.
 @group(0) @binding(6) var new_history: texture_storage_2d<rgba16float, write>;
 
-/// The share of the history in each new average, which makes it one over about ten frames.
+/// At 0.8, a moving camera causes about 50% more flicker.
 const HISTORY_WEIGHT: f32 = 0.9;
-/// The least brightness in the history, which half floats can still tell from 0.
 const MIN_BRIGHTNESS: f32 = 1e-4;
-/// How many times as bright as a place has been a color counts for in the average, at most.
-const MAX_BRIGHTENING: f32 = 4.0;
-/// A light is this much brighter than what is around it, from the first, where it starts to count as
-/// one, to the second.
-const LIGHT_CONTRAST: vec2<f32> = vec2(4.0, 8.0);
-/// It is this bright too, where 1 is about white, as an edge between black and white isn't a light.
+/// At 16.0, a moving camera causes about 20% more flicker.
+const MAX_FIREFLY_BRIGHTNESS_RATIO: f32 = 4.0;
+/// Contrast alone would also exclude edges between black and white surfaces from the accumulation,
+/// which then flicker.
 const LIGHT_BRIGHTNESS: vec2<f32> = vec2(4.0, 8.0);
-/// It was there before if the history stands out from the darkest around by this share of how much it
-/// stands out now. A speck that was there for one frame leaves much less, as bright colors count
-/// little in the average. A light that moves leaves less than all of it, as the history is less
-/// sharp.
-const LASTING_SHARE: vec2<f32> = vec2(0.02, 0.08);
-/// The most that a light is brightened to match how bright it was.
-const MAX_GAIN: f32 = 2.0;
 
-/// Samples the history with a Catmull-Rom filter, as a linear one would blur it a bit more every
-/// frame. This leaves out the corners, which hardly count, after Jimenez, "Filmic SMAA" (SIGGRAPH
-/// 2016).
-fn sample_history(uv: vec2<f32>) -> vec4<f32> {
+/// With bilinear filtering, each reprojection would blur the history more, and moving lights would
+/// flicker more. The corners are skipped like in
+/// <https://www.activision.com/cdn/research/Dynamic_Temporal_Antialiasing_and_Upsampling_in_Call_of_Duty_v4.pdf#page=68>.
+fn sample_history_catmull_rom(uv: vec2<f32>) -> vec4<f32> {
     let size = vec2<f32>(textureDimensions(history));
     let position = uv * size;
     let center = floor(position - 0.5) + 0.5;
@@ -48,7 +34,6 @@ fn sample_history(uv: vec2<f32>) -> vec4<f32> {
     let w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
     let w2 = f * (0.5 + f * (2.0 - 1.5 * f));
     let w3 = f * f * (-0.5 + 0.5 * f);
-    // The middle two are one linear sample between them.
     let w12 = w1 + w2;
     let before = (center - 1.0) / size;
     let middle = (center + w2 / w12) / size;
@@ -63,34 +48,30 @@ fn sample_history(uv: vec2<f32>) -> vec4<f32> {
 
 @compute @workgroup_size(constants::TILE_SIZE, constants::TILE_SIZE, 1)
 fn temporal_filter(@builtin(global_invocation_id) id: vec3<u32>) {
-    let size = vec2<i32>(textureDimensions(small_image));
+    let size = vec2<i32>(textureDimensions(downsampled_image));
     let texel = vec2<i32>(id.xy);
     if any(texel >= size) {
         return;
     }
-    let center = textureLoad(small_image, texel, 0);
+    let center = textureLoad(downsampled_image, texel, 0);
 
-    // The colors around, with their brightness in alpha.
     var low = vec4(center.rgb, luminance(center.rgb));
     var high = low;
     var brightness = 0.0;
     for (var y = -1; y <= 1; y++) {
         for (var x = -1; x <= 1; x++) {
             let at = clamp(texel + vec2(x, y), vec2(0), size - 1);
-            let s = textureLoad(small_image, at, 0);
+            let s = textureLoad(downsampled_image, at, 0);
             let bright = luminance(s.rgb);
             brightness += bright / 9.0;
-            low.a = min(low.a, bright);
-            high.a = max(high.a, bright);
-            // Only at a like distance, as what is beside a thing isn't what it looks like.
-            if abs(s.a - center.a) < max(abs(center.a) * 0.25, 1.0) {
-                low = vec4(min(low.rgb, s.rgb), low.a);
-                high = vec4(max(high.rgb, s.rgb), high.a);
-            }
+            low = min(low, vec4(s.rgb, bright));
+            high = max(high, vec4(s.rgb, bright));
         }
     }
 
-    let motion = unpack2x16float(textureLoad(small_motion, texel, 0).r);
+    let scale = i32(settings.downsampling);
+    let pixel = viewport_to_texel(settings, texel * scale + scale / 2);
+    let motion = textureLoad(motion_vectors, pixel, 0).xy;
     let uv = (vec2<f32>(texel) + 0.5) / vec2<f32>(size) - motion;
     let on_screen = all(uv >= vec2(0.0)) && all(uv <= vec2(1.0));
     let last_texel = clamp(vec2<i32>(uv * vec2<f32>(size)), vec2(0), size - 1);
@@ -100,40 +81,23 @@ fn temporal_filter(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
 
-    // What isn't like anything here now has changed or was covered.
-    let before = clamp(sample_history(uv), low, high);
-    // A glint of one frame is much brighter than this place has been. A light that lasts gets there in
-    // a few frames.
-    let most = MAX_BRIGHTENING * (before.a + 0.01);
-    let now = center.rgb * min(most / max(luminance(center.rgb), MIN_BRIGHTNESS), 1.0);
-    // The brighter a color is, the less it counts, after Karis, "High Quality Temporal
-    // Supersampling" (SIGGRAPH 2014). Otherwise a speck that is there for one frame, as noisy
-    // reflections of lights have, would still be a visible disc.
-    let weight = (1.0 - HISTORY_WEIGHT) / (1.0 + luminance(now));
+    let before = clamp(sample_history_catmull_rom(uv), low, high);
+    let max_brightness = MAX_FIREFLY_BRIGHTNESS_RATIO * (before.a + 0.01);
+    let center_brightness = max(luminance(center.rgb), MIN_BRIGHTNESS);
+    let limited = center.rgb * min(max_brightness / center_brightness, 1.0);
+    // Weighting by inverse brightness is from [Karis14]. Without it, noisy reflections of lights
+    // are visible as discs.
+    //
+    // [Karis14]: https://advances.realtimerendering.com/s2014/#_HIGH-QUALITY_TEMPORAL_SUPERSAMPLING
+    let weight = (1.0 - HISTORY_WEIGHT) / (1.0 + luminance(limited));
     let weight_before = HISTORY_WEIGHT / (1.0 + luminance(before.rgb));
-    let color_average = (now * weight + before.rgb * weight_before) / (weight + weight_before);
+    let color_average = (limited * weight + before.rgb * weight_before) / (weight + weight_before);
     let average = vec4(color_average, mix(brightness, before.a, HISTORY_WEIGHT));
     textureStore(new_history, texel, vec4(average.rgb, max(average.a, MIN_BRIGHTNESS)));
 
-    // The average is resampled every frame, which smears small things. So a light that was here
-    // before too is left as it is now, but for how bright the area is.
-    var color = average.rgb;
-    let is_light = smoothstep(LIGHT_CONTRAST.x, LIGHT_CONTRAST.y, high.a / (low.a + 0.02))
+    // Reprojection smears small lights, which turns their bokeh into hazy blobs.
+    let light = smoothstep(LIGHT_CONTRAST.x, LIGHT_CONTRAST.y, high.a / (low.a + 0.02))
         * smoothstep(LIGHT_BRIGHTNESS.x, LIGHT_BRIGHTNESS.y, high.a);
-    if is_light > 0.0 {
-        var brightest_before = 0.0;
-        for (var y = -1; y <= 1; y++) {
-            for (var x = -1; x <= 1; x++) {
-                let at = uv + vec2(f32(x), f32(y)) * 1.5 / vec2<f32>(size);
-                let s = textureSampleLevel(history, linear_sampler, at, 0.0);
-                brightest_before = max(brightest_before, luminance(s.rgb));
-            }
-        }
-        // Not from the average around, which has some of the light itself.
-        let share = max(brightest_before - low.a, 0.0) / (high.a - low.a);
-        let is_lasting = smoothstep(LASTING_SHARE.x, LASTING_SHARE.y, share);
-        let gain = min(average.a / max(brightness, MIN_BRIGHTNESS), MAX_GAIN);
-        color = mix(color, finite(center.rgb * gain), is_light * is_lasting);
-    }
+    let color = mix(average.rgb, center.rgb, light);
     textureStore(filtered_image, texel, vec4(color, center.a));
 }

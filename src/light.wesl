@@ -1,11 +1,8 @@
-/// A pixel of the small image with something small and bright. Must match `LIGHT_SIZE` in Rust.
+/// Must match `LIGHT_SIZE` in Rust.
 struct Light {
-    /// How much brighter it is than what is around it.
+    /// In excess of the color around the light.
     color: vec3<f32>,
-    /// Its blur radius.
-    radius: f32,
-    /// In pixels of the small image.
-    position: vec2<f32>,
-    /// How wide it is.
+    blur_radius: f32,
+    center: vec2<f32>,
     width: f32,
 }

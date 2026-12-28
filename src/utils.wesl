@@ -1,14 +1,11 @@
-//! What the passes of depth of field share.
+//! Types and functions shared by the depth of field passes.
 //!
-//! The small image, which is what gets blurred, has a half or a quarter of the view's width and
-//! height.
-//!
-//! A blur radius is in pixels of the small image, and signed: negative nearer than the focus,
-//! positive beyond it. Pixels are relative to the camera's viewport.
+//! Unless noted otherwise, blur radii, positions and sizes are in pixels of the downsampled image,
+//! relative to the camera's viewport. Blur radii are negative in front of the focal plane.
 
 import bevy_render::maths::PI;
 
-/// See `DepthOfFieldUniform` in Rust.
+/// Must match `DepthOfFieldUniform` in Rust, which documents the fields.
 struct DepthOfField {
     depth_from_view: vec4<f32>,
     viewport: vec4<u32>,
@@ -23,40 +20,42 @@ struct DepthOfField {
     aperture_apothem: f32,
     aperture_reach: f32,
     reset: u32,
-    scale: u32,
+    downsampling: u32,
 }
 
-/// Pixels of the small image along each side of a tile.
 const TILE_SIZE: i32 = i32(constants::TILE_SIZE);
-/// Points at multiples of this angle are spread evenly around a spiral.
 const GOLDEN_ANGLE: f32 = 2.39996323;
-/// Just under the largest number that fits in the images, which are half floats.
-const MAX_COLOR: f32 = 65000.0;
-/// The sky's depth is 0, which would be at an infinite distance.
+const MAX_HALF_FLOAT: f32 = 65504.0;
+/// Smaller blurs stay within a single pixel.
+const MIN_FULL_SIZE_RADIUS: f32 = 0.5;
+/// The sky has a depth of 0.0, which would divide by zero in a perspective view.
 const MIN_DEPTH: f32 = 1e-9;
-/// Two pixels of the full size image, in pixels of the shrunk one. The layers start at this blur radius,
-/// and have all of a pixel at twice as much. What is less blurred is blurred at full size instead, in
-/// `composite`.
-fn layers_start(settings: DepthOfField) -> f32 {
-    return 2.0 / f32(settings.scale);
+
+/// At a quarter of the resolution, half of this radius doubles the error compared to a reference at
+/// f/4, because surfaces that are almost in focus become too blurry.
+fn min_layer_radius(settings: DepthOfField) -> f32 {
+    let full_size_pixels = 2.0;
+    return full_size_pixels / f32(settings.downsampling);
 }
 
-/// The gather's noise is smoothed from the first of these blur radii, and fully at the second.
-const SMOOTHED_RADII: vec2<f32> = vec2(1.0, 4.0);
+/// The brightness of a light relative to its surroundings. Lower values also extract the detail of
+/// ordinary surfaces, which increases the error compared to a reference by 1%.
+const LIGHT_CONTRAST: vec2<f32> = vec2(4.0, 8.0);
+/// Smoothing would visibly widen smaller blurs.
+const SMOOTHING_FADE_RADII: vec2<f32> = vec2(1.0, 4.0);
 
-/// The pixel of the full size image, and of its depth, at a pixel of the viewport.
-fn full_size_pixel(settings: DepthOfField, pixel: vec2<i32>) -> vec2<i32> {
+fn viewport_to_texel(settings: DepthOfField, pixel: vec2<i32>) -> vec2<i32> {
     let viewport = vec4<i32>(settings.viewport);
     return viewport.xy + clamp(pixel, vec2(0), viewport.zw - 1);
 }
 
-/// The blur radius of something at this depth.
+/// Must match `perspective_blur_radius` in the Rust tests.
 fn blur_radius(settings: DepthOfField, depth: f32) -> f32 {
     let d = max(depth, MIN_DEPTH);
     let m = settings.depth_from_view;
     let z = min((m.y - d * m.w) / (m.x - d * m.z), settings.max_depth);
-    // See `calculate_circle_of_confusion` in Bevy's `dof.wesl` for the derivation. It is the same
-    // in an orthographic view, but for the division by distance.
+    // See `calculate_circle_of_confusion` in Bevy's `dof.wesl` for the derivation. An orthographic
+    // view doesn't divide by the distance.
     var radius = settings.blur_scale * (z - settings.focal_distance);
     if m.w != 1.0 {
         radius *= settings.focal_distance / z;
@@ -64,41 +63,37 @@ fn blur_radius(settings: DepthOfField, depth: f32) -> f32 {
     return clamp(radius, -settings.max_radius, settings.max_radius);
 }
 
-/// Without this, one infinite pixel would become a disc of them. Most GPUs turn NaN into 0 here too.
+/// Prevents a single infinite pixel from being blurred into a disc of infinite pixels.
 fn finite(color: vec3<f32>) -> vec3<f32> {
-    return clamp(color, vec3(0.0), vec3(MAX_COLOR));
+    return clamp(color, vec3(0.0), vec3(MAX_HALF_FLOAT));
 }
 
 fn luminance(color: vec3<f32>) -> f32 {
     return dot(color, vec3(0.2126, 0.7152, 0.0722));
 }
 
-/// How much of something with this blur radius `composite` takes from the background layer.
-fn in_background(settings: DepthOfField, radius: f32) -> f32 {
-    let start = layers_start(settings);
+fn background_layer_weight(settings: DepthOfField, radius: f32) -> f32 {
+    let start = min_layer_radius(settings);
     return smoothstep(start, 2.0 * start, radius);
 }
 
-/// How much of something with this blur radius is in the foreground layer.
-fn in_foreground(settings: DepthOfField, radius: f32) -> f32 {
-    let start = layers_start(settings);
+fn foreground_layer_weight(settings: DepthOfField, radius: f32) -> f32 {
+    let start = min_layer_radius(settings);
     return smoothstep(start, 2.0 * start, -radius);
 }
 
-/// Whether something with this blur radius is seen in the foreground layer alone, and what the
-/// full size image has there is hidden.
-fn is_foreground_only(settings: DepthOfField, radius: f32) -> f32 {
-    return in_foreground(settings, radius + layers_start(settings));
+/// This starts where `foreground_layer_weight` reaches 1.0, because the full-size image is still
+/// partially visible before that.
+fn foreground_only_weight(settings: DepthOfField, radius: f32) -> f32 {
+    return foreground_layer_weight(settings, radius + min_layer_radius(settings));
 }
 
-/// How much of a pixel at this distance from its center a disc covers.
 fn disc_coverage(radius: f32, distance: f32) -> f32 {
     return saturate(radius - distance + 0.5);
 }
 
-/// The distance from the aperture's center to its edge, in a direction, for an aperture with the
-/// area of a circle of radius 1.
-fn aperture_edge(settings: DepthOfField, angle: f32) -> f32 {
+/// The angle is counterclockwise, with y pointing up.
+fn aperture_edge_distance(settings: DepthOfField, angle: f32) -> f32 {
     if settings.blades < 3u {
         return 1.0;
     }

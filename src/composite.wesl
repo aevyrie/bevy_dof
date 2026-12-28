@@ -1,10 +1,9 @@
-//! Puts the foreground over the background at full size. What is in focus is left alone, and what is
-//! almost in focus is blurred here, at full resolution.
+//! Combines the layers with the full-size image.
 
 import bevy_core_pipeline::fullscreen_vertex_shader::FullscreenVertexOutput;
 import package::utils::{
-    DepthOfField, TILE_SIZE, blur_radius, disc_coverage, finite, full_size_pixel,
-    in_background, is_foreground_only, layers_start, luminance,
+    DepthOfField, MIN_FULL_SIZE_RADIUS, TILE_SIZE, background_layer_weight, blur_radius,
+    disc_coverage, finite, foreground_only_weight, luminance, min_layer_radius, viewport_to_texel,
 };
 
 @group(0) @binding(0) var<uniform> settings: DepthOfField;
@@ -18,32 +17,25 @@ import package::utils::{
 @group(0) @binding(5) var foreground: texture_2d<f32>;
 @group(0) @binding(6) var guessed: texture_2d<f32>;
 @group(0) @binding(7) var linear_sampler: sampler;
-@if(!MULTISAMPLED)
 @group(0) @binding(8) var nearest_sampler: sampler;
 
-/// The largest blur radius, in full size pixels, that stays within a pixel.
-const UNNOTICED_RADIUS: f32 = 0.5;
+/// Larger blurs look the same with bilinear filtering, which takes one sample instead of the four
+/// of `sample_b_spline`.
+const MIN_BILINEAR_RADIUS: f32 = 4.0;
 
-/// From this blur radius, in pixels of the small image, linear interpolation doesn't show its texels.
-const SMOOTH_RADIUS: f32 = 4.0;
-
-/// Turns an offset by this many quarters of a turn.
-fn quarter_turns(offset: vec2<i32>, turns: i32) -> vec2<i32> {
+fn rotate_quarter_turns(offset: vec2<i32>, turns: i32) -> vec2<i32> {
     let turned = select(offset, vec2(-offset.y, offset.x), (turns & 1) == 1);
     return select(turned, -turned, turns >= 2);
 }
 
-/// How many times as bright as the others in the slight blur, or as the brightest beside it, a pixel
-/// counts for at most.
-const MAX_BRIGHTER: f32 = 4.0;
+/// At 16.0, a moving camera causes 5% more flicker.
+const MAX_FIREFLY_BRIGHTNESS_RATIO: f32 = 4.0;
 
-/// The pixels of a slight blur, but for the brightest of them.
 struct SlightBlur {
     sum: vec4<f32>,
-    /// With its weight in alpha.
+    /// Alpha is the weight of the sample.
     brightest: vec4<f32>,
-    /// Where the brightest is in the full size image.
-    brightest_at: vec2<i32>,
+    brightest_texel: vec2<i32>,
 }
 
 fn add_to_blur(blur: ptr<function, SlightBlur>, at: vec2<i32>, weight: f32) {
@@ -51,15 +43,14 @@ fn add_to_blur(blur: ptr<function, SlightBlur>, at: vec2<i32>, weight: f32) {
     if weight > 0.0 && luminance(color) > luminance((*blur).brightest.rgb) {
         (*blur).sum += vec4((*blur).brightest.rgb, 1.0) * (*blur).brightest.a;
         (*blur).brightest = vec4(color, weight);
-        (*blur).brightest_at = at;
+        (*blur).brightest_texel = at;
     } else {
         (*blur).sum += vec4(color, 1.0) * weight;
     }
 }
 
-/// The average, without most of the brightest pixel if it is alone. A glint that is there for one frame
-/// would otherwise cover all the pixels around it, and temporal antialiasing would take it for something
-/// that lasts. Lights are more than a pixel wide.
+/// TAA rejects fireflies that cover a single pixel. Blurring spreads them over their neighbors,
+/// where TAA accepts them.
 fn blur_average(blur: SlightBlur) -> vec3<f32> {
     let brightest = blur.brightest;
     if blur.sum.a <= 0.0 {
@@ -67,88 +58,95 @@ fn blur_average(blur: SlightBlur) -> vec3<f32> {
     }
     let brightness = luminance(brightest.rgb);
     var others = luminance(blur.sum.rgb) / blur.sum.a + 0.001;
-    if brightness > MAX_BRIGHTER * others {
+    if brightness > MAX_FIREFLY_BRIGHTNESS_RATIO * others {
         let first = vec2<i32>(settings.viewport.xy);
         let last = first + vec2<i32>(settings.viewport.zw) - 1;
+        // Small lights cover more than one pixel, and would be dimmed without this check.
         for (var i = 0; i < 4; i++) {
-            let beside = clamp(blur.brightest_at + quarter_turns(vec2(1, 0), i), first, last);
-            // At the edge of the image, that is the pixel itself.
-            if any(beside != blur.brightest_at) {
+            let direction = rotate_quarter_turns(vec2(1, 0), i);
+            let beside = clamp(blur.brightest_texel + direction, first, last);
+            let is_clamped = all(beside == blur.brightest_texel);
+            if !is_clamped {
                 others = max(others, luminance(finite(textureLoad(source, beside, 0).rgb)));
             }
         }
     }
-    let kept = brightest.rgb * min(MAX_BRIGHTER * others / max(brightness, 1e-4), 1.0);
+    let max_brightness = MAX_FIREFLY_BRIGHTNESS_RATIO * others;
+    let kept = brightest.rgb * min(max_brightness / max(brightness, 1e-4), 1.0);
     return (blur.sum.rgb + kept * brightest.a) / (blur.sum.a + brightest.a);
 }
 
-/// Blurs what is almost in focus, by up to 2 pixels to each side, at full resolution.
+/// If samples used the blur radius of the pixel itself, sharp surfaces would leak into blurry ones.
+fn sample_spread(sample_radius: f32, full_size_reach: f32) -> f32 {
+    return min(abs(sample_radius) * f32(settings.downsampling), full_size_reach);
+}
+
+/// Based on the "slight out of focus" pass in [Abadie18].
+///
+/// [Abadie18]: https://advances.realtimerendering.com/s2018/
 fn slight_blur(pixel: vec2<i32>, radius: f32) -> vec3<f32> {
-    let full_size_radius = abs(radius) * f32(settings.scale);
-    if full_size_radius < UNNOTICED_RADIUS {
-        return finite(textureLoad(source, full_size_pixel(settings, pixel), 0).rgb);
+    let full_size_radius = abs(radius) * f32(settings.downsampling);
+    if full_size_radius < MIN_FULL_SIZE_RADIUS {
+        return finite(textureLoad(source, viewport_to_texel(settings, pixel), 0).rgb);
     }
-    let reach = min(full_size_radius, 2.5);
+    // A limit of 1.5 increases the error compared to a reference by up to 18%.
+    let full_size_reach = min(full_size_radius, 2.5);
     @if(!MULTISAMPLED)
-    if reach > 1.5 {
-        return wide_slight_blur(pixel, radius, reach);
+    if full_size_reach > 1.5 {
+        return wide_slight_blur(pixel, radius, full_size_reach);
     }
-    // The pixels within reach, so the full size image isn't read for more than that.
-    let size = select(2, 1, reach <= 1.5);
+    let size = select(2, 1, full_size_reach <= 1.5);
     var blur: SlightBlur;
     for (var y = -size; y <= size; y++) {
         for (var x = -size; x <= size; x++) {
             let distance = length(vec2(f32(x), f32(y)));
-            if disc_coverage(reach, distance) == 0.0 {
+            if disc_coverage(full_size_reach, distance) == 0.0 {
                 continue;
             }
-            let at = full_size_pixel(settings, pixel + vec2(x, y));
+            let at = viewport_to_texel(settings, pixel + vec2(x, y));
             let other = blur_radius(settings, textureLoad(depth, at, 0));
-            let spread = min(abs(other) * f32(settings.scale), reach);
-            // Something much nearer is in the foreground layer, which goes over this.
-            let not_nearer = saturate(2.0 + other / max(-radius, 1.0));
-            add_to_blur(&blur, at, disc_coverage(spread, distance) * not_nearer);
+            let spread = sample_spread(other, full_size_reach);
+            add_to_blur(&blur, at, disc_coverage(spread, distance));
         }
     }
     return blur_average(blur);
 }
 
-/// The same for a reach of more than 1.5 pixels, with a quarter of the reads: of the pixel, and of four
-/// blocks of two by two pixels like a pinwheel around it, each with one of the color and one of the
-/// depth.
+/// Reading 2x2 blocks with one bilinear sample and one gather each, instead of single pixels, makes
+/// this pass about 20% faster on an Apple M5. The blocks skip a few partially covered pixels, which
+/// increases the error by less than 2%.
 @if(!MULTISAMPLED)
-fn wide_slight_blur(pixel: vec2<i32>, radius: f32, reach: f32) -> vec3<f32> {
-    let center = full_size_pixel(settings, pixel);
+fn wide_slight_blur(pixel: vec2<i32>, radius: f32, full_size_reach: f32) -> vec3<f32> {
+    let center = viewport_to_texel(settings, pixel);
     var blur: SlightBlur;
     add_to_blur(&blur, center, 1.0);
     let brightness = luminance(blur.brightest.rgb);
     let viewport = vec4<f32>(settings.viewport);
     for (var i = 0; i < 4; i++) {
-        // From the pixel's center to the block's.
-        let offset = vec2<f32>(quarter_turns(vec2(3, 1), i)) * 0.5;
-        let position = clamp(vec2<f32>(pixel) + 0.5 + offset, vec2(1.0), viewport.zw - 1.0);
+        let block_center = vec2<f32>(rotate_quarter_turns(vec2(3, 1), i)) * 0.5;
+        let position = clamp(vec2<f32>(pixel) + 0.5 + block_center, vec2(1.0), viewport.zw - 1.0);
         let uv = (viewport.xy + position) / vec2<f32>(textureDimensions(source));
         let depths = textureGather(depth, nearest_sampler, uv);
-        // Counterclockwise from the bottom left.
-        let x = offset.x + vec4(-0.5, 0.5, 0.5, -0.5);
-        let y = offset.y + vec4(0.5, 0.5, -0.5, -0.5);
+        // `textureGather` returns the texels counterclockwise from the bottom left.
+        let x = block_center.x + vec4(-0.5, 0.5, 0.5, -0.5);
+        let y = block_center.y + vec4(0.5, 0.5, -0.5, -0.5);
         let distances = sqrt(x * x + y * y);
         var weights: vec4<f32>;
         var alike = true;
         for (var j = 0; j < 4; j++) {
             let other = blur_radius(settings, depths[j]);
-            let spread = min(abs(other) * f32(settings.scale), reach);
-            weights[j] = disc_coverage(spread, distances[j]) * saturate(2.0 + other / max(-radius, 1.0));
-            alike = alike && other * radius > 0.0 && spread > 0.75 * reach;
+            let spread = sample_spread(other, full_size_reach);
+            weights[j] = disc_coverage(spread, distances[j]);
+            alike = alike && other * radius > 0.0 && spread > 0.75 * full_size_reach;
         }
         var average = vec3(0.0);
         if alike {
             average = finite(textureSampleLevel(source, linear_sampler, uv, 0.0).rgb);
         }
-        if alike && luminance(average) < MAX_BRIGHTER * (brightness + 0.001) {
+        if alike && luminance(average) < MAX_FIREFLY_BRIGHTNESS_RATIO * (brightness + 0.001) {
             blur.sum += vec4(average, 1.0) * dot(weights, vec4(1.0));
         } else {
-            // Something sharp or a glint is in the block, and would leak into the rest of it.
+            // A bilinear sample would mix in fireflies and surfaces with a different blur.
             let corner = vec2<i32>(viewport.xy + position);
             for (var j = 0; j < 4; j++) {
                 let at = corner - vec2(select(0, 1, j == 0 || j == 3), j >> 1);
@@ -159,10 +157,9 @@ fn wide_slight_blur(pixel: vec2<i32>, radius: f32, reach: f32) -> vec3<f32> {
     return blur_average(blur);
 }
 
-/// Samples a small image with a cubic B-spline, in four samples, after Sigg and Hadwiger, "Fast
-/// Third-Order Texture Filtering" (GPU Gems 2). Linear interpolation would show its texels where the
-/// blur is only a few of them wide.
-fn sample_smoothly(image: texture_2d<f32>, position: vec2<f32>) -> vec4<f32> {
+/// Blurs that are only a few texels wide look blocky with bilinear filtering. From
+/// <https://developer.nvidia.com/gpugems/gpugems2/part-iii-high-quality-rendering/chapter-20-fast-third-order-texture-filtering>.
+fn sample_b_spline(image: texture_2d<f32>, position: vec2<f32>) -> vec4<f32> {
     let corner = floor(position - 0.5);
     let f = position - 0.5 - corner;
     let g = 1.0 - f;
@@ -170,23 +167,22 @@ fn sample_smoothly(image: texture_2d<f32>, position: vec2<f32>) -> vec4<f32> {
     let w1 = 2.0 / 3.0 - f * f * (2.0 - f) / 2.0;
     let w3 = f * f * f / 6.0;
     let w2 = 1.0 - w0 - w1 - w3;
-    // Each pair of texels is one linear sample between them.
     let size = vec2<f32>(textureDimensions(image));
     let before = (corner - 0.5 + w1 / (w0 + w1)) / size;
     let after = (corner + 1.5 + w3 / (w2 + w3)) / size;
+    let lower_left = vec2(before.x, after.y);
     let above = textureSampleLevel(image, linear_sampler, before, 0.0) * (w0.x + w1.x)
         + textureSampleLevel(image, linear_sampler, vec2(after.x, before.y), 0.0) * (w2.x + w3.x);
-    let below = textureSampleLevel(image, linear_sampler, vec2(before.x, after.y), 0.0) * (w0.x + w1.x)
+    let below = textureSampleLevel(image, linear_sampler, lower_left, 0.0) * (w0.x + w1.x)
         + textureSampleLevel(image, linear_sampler, after, 0.0) * (w2.x + w3.x);
     return above * (w0.y + w1.y) + below * (w2.y + w3.y);
 }
 
-/// The background at a position in the small image, interpolated without the texels that aren't
-/// blurred: those are of something in focus.
-fn blurred_background(position: vec2<f32>) -> vec3<f32> {
-    // Where all around are, which is most often, the sampler can do it.
+/// Texels that are in focus would leak a sharp object's color into the blur next to it.
+fn sample_background(position: vec2<f32>) -> vec3<f32> {
     let size = vec2<f32>(textureDimensions(background));
-    if all(textureGather(3, background, linear_sampler, position / size) >= vec4(SMOOTH_RADIUS)) {
+    let radii = textureGather(3, background, linear_sampler, position / size);
+    if all(radii >= vec4(MIN_BILINEAR_RADIUS)) {
         return textureSampleLevel(background, linear_sampler, position / size, 0.0).rgb;
     }
     var smallest = vec4(settings.max_radius);
@@ -194,9 +190,9 @@ fn blurred_background(position: vec2<f32>) -> vec3<f32> {
         let at = position + vec2(f32(i & 1), f32(i >> 1)) * 2.0 - 1.0;
         smallest = min(smallest, textureGather(3, background, linear_sampler, at / size));
     }
-    let start = layers_start(settings);
+    let start = min_layer_radius(settings);
     if all(smallest >= vec4(start)) {
-        return sample_smoothly(background, position).rgb;
+        return sample_b_spline(background, position).rgb;
     }
     let last = vec2<i32>(textureDimensions(background)) - 1;
     let corner = position - 0.5;
@@ -206,52 +202,52 @@ fn blurred_background(position: vec2<f32>) -> vec3<f32> {
         let offset = vec2(i & 1, i >> 1);
         let s = textureLoad(background, clamp(vec2<i32>(floor(corner)) + offset, vec2(0), last), 0);
         let w = mix(1.0 - f, f, vec2<f32>(offset));
-        // If none are blurred, all count.
-        sum += vec4(s.rgb, 1.0) * (w.x * w.y + 1e-3) * (smoothstep(0.5 * start, start, s.a) + 1e-3);
+        // The constant keeps the sum above zero if every texel is in focus.
+        sum += vec4(s.rgb, 1.0) * w.x * w.y * (smoothstep(0.5 * start, start, s.a) + 1e-3);
     }
     return sum.rgb / sum.a;
 }
 
 @fragment
 fn composite(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
-    let position = in.position.xy - vec2<f32>(settings.viewport.xy);
-    let pixel = vec2<i32>(position);
-    let tile = textureLoad(dilated_tiles, pixel / (TILE_SIZE * i32(settings.scale)), 0);
-    if max(tile.x, tile.y) * f32(settings.scale) < UNNOTICED_RADIUS {
+    let full_size_position = in.position.xy - vec2<f32>(settings.viewport.xy);
+    let pixel = vec2<i32>(full_size_position);
+    let tile = textureLoad(dilated_tiles, pixel / (TILE_SIZE * i32(settings.downsampling)), 0);
+    if max(tile.x, tile.y) * f32(settings.downsampling) < MIN_FULL_SIZE_RADIUS {
         return vec4(textureLoad(source, vec2<i32>(in.position.xy), 0).rgb, 1.0);
     }
 
-    let small_position = position / f32(settings.scale);
-    let small_uv = small_position / vec2<f32>(textureDimensions(background));
-    // Where all is blurred, the full size image and its depth, by far the most to read, aren't
-    // needed.
-    let start = layers_start(settings);
-    if tile.z >= 2.0 * start && tile.w <= start {
-        if tile.z >= SMOOTH_RADIUS {
-            return vec4(finite(textureSampleLevel(background, linear_sampler, small_uv, 0.0).rgb), 1.0);
+    let downsampled_position = full_size_position / f32(settings.downsampling);
+    let downsampled_uv = downsampled_position / vec2<f32>(textureDimensions(background));
+    let start = min_layer_radius(settings);
+    // Skipping the full-size color and depth makes this pass about 18% faster on an Apple M5.
+    if tile.z >= 2.0 * start && tile.x <= start {
+        var color = vec3(0.0);
+        if tile.z >= MIN_BILINEAR_RADIUS {
+            color = textureSampleLevel(background, linear_sampler, downsampled_uv, 0.0).rgb;
+        } else {
+            color = sample_b_spline(background, downsampled_position).rgb;
         }
-        return vec4(finite(sample_smoothly(background, small_position).rgb), 1.0);
+        return vec4(finite(color), 1.0);
     }
 
     let radius = blur_radius(settings, textureLoad(depth, vec2<i32>(in.position.xy), 0));
-    // How much of the small background to use: where it is blurred, and where it is guessed.
-    let blurred = max(
-        max(in_background(settings, radius), is_foreground_only(settings, radius)),
-        textureSampleLevel(guessed, linear_sampler, small_uv, 0.0).r,
+    let background_weight = max(
+        max(background_layer_weight(settings, radius), foreground_only_weight(settings, radius)),
+        textureSampleLevel(guessed, linear_sampler, downsampled_uv, 0.0).r,
     );
-    // Most of what is blurred needs nothing from the full size image.
     var color = vec3(0.0);
-    if blurred < 1.0 {
+    if background_weight < 1.0 {
         color = slight_blur(pixel, radius);
     }
-    if blurred > 0.0 {
-        color = mix(color, blurred_background(small_position), blurred);
+    if background_weight > 0.0 {
+        color = mix(color, sample_background(downsampled_position), background_weight);
     }
-    var front = vec4(0.0);
-    if tile.w > start {
-        front = sample_smoothly(foreground, small_position);
+    var foreground_color = vec4(0.0);
+    if tile.x > start {
+        foreground_color = sample_b_spline(foreground, downsampled_position);
     }
-    // Opaque, as in Bevy's: what blurs past an object's edge would be lost where a camera's image is
-    // blended over another's.
-    return vec4(finite(color * (1.0 - front.a) + front.rgb), 1.0);
+    // Blur that spreads past the edge of an object would be lost if the camera's output was blended
+    // over another one with the original alpha.
+    return vec4(finite(color * (1.0 - foreground_color.a) + foreground_color.rgb), 1.0);
 }

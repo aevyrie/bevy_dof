@@ -1,22 +1,12 @@
-//! Depth of field for Bevy, as a standalone plugin: a low resolution gather that keeps what is
-//! nearer than the focus apart from the rest, as current game engines do.
+//! Depth of field for Bevy, as a standalone plugin.
 //!
 //! Add [`DepthOfFieldPlugin`] to the app, and the [`DepthOfField`] component to a camera, instead
 //! of Bevy's own component of the same name.
 //!
-//! The technique is after Jimenez, "Next Generation Post Processing in Call of Duty: Advanced
-//! Warfare" (SIGGRAPH 2014), and Abadie, "A Life of a Bokeh" (SIGGRAPH 2018). Its passes, each in
-//! the shader of the same name:
+//! The implementation is based on [Jimenez14] and [Abadie18].
 //!
-//! 1. `downsample` shrinks the image with each pixel's blur radius, and finds the
-//!    largest radii in each tile.
-//! 2. `dilate` finds the largest radii that reach each tile from the tiles around it.
-//! 3. `temporal_filter` averages the image over the last frames, if there are motion vectors.
-//! 4. `find_lights` takes small bright things out of the image.
-//! 5. `gather` blurs the image into a background and a foreground layer.
-//! 6. `smooth_layers` averages out the gather's noise.
-//! 7. `composite` puts the layers together at full size, with what is in focus.
-//! 8. `draw_lights` adds the small bright things, each as an image of the aperture.
+//! [Jimenez14]: http://www.iryoku.com/next-generation-post-processing-in-call-of-duty-advanced-warfare
+//! [Abadie18]: https://advances.realtimerendering.com/s2018/
 
 mod node;
 mod pipeline;
@@ -44,11 +34,12 @@ use bevy::{
 use pipeline::DepthOfFieldPipelines;
 use uniform::DepthOfFieldUniform;
 
-/// Adds [`DepthOfField`] to the app.
+/// A plugin that adds support for the [`DepthOfField`] effect.
 #[derive(Default)]
 pub struct DepthOfFieldPlugin;
 
-/// Blurs what a [`Camera3d`] isn't focused on, like a lens does.
+/// A component that enables a depth of field postprocessing effect when attached to a [`Camera3d`],
+/// simulating the focus of a camera lens.
 ///
 /// ```
 /// # use bevy::{core_pipeline::prepass::MotionVectorPrepass, prelude::*};
@@ -61,7 +52,7 @@ pub struct DepthOfFieldPlugin;
 ///         aperture_f_stops: 1.4,
 ///         ..default()
 ///     },
-///     // Optional: without these two, small bright things flicker.
+///     // Optional, see the usage notes.
 ///     MotionVectorPrepass,
 ///     Msaa::Off,
 /// ));
@@ -71,23 +62,23 @@ pub struct DepthOfFieldPlugin;
 /// The amount of blur follows from the focal distance, f-number, sensor height and field of view,
 /// and matches Bevy's own depth of field with the same settings, up to the largest blur of each.
 ///
-/// It runs before temporal antialiasing, motion blur and bloom.
+/// This runs before temporal anti-aliasing, motion blur and bloom.
 ///
 /// # Usage notes
 ///
-/// - Things smaller than a pixel that are there in one frame and gone in the next, such as glints,
-///   flicker, each as a whole disc. With a [`MotionVectorPrepass`] and [`Msaa::Off`], both of which
-///   [`TemporalAntiAliasing`] needs too, they are averaged over the last frames instead.
-/// - What a blurred thing in the foreground hides isn't in the image, so the background seen through
-///   its edge is guessed from what is around it.
-/// - Transparent things blur like what is behind them.
-/// - The image comes out opaque, so don't use it on a camera that is drawn over another's image.
-/// - Cameras that share a render target, as for split screen, also need [`Hdr`]. Without it their image
-///   is tonemapped before this blurs it, and bright things lose their discs.
-/// - Custom projections get no blur, and DLSS isn't supported. A [`sub_camera_view`] or an oblique
-///   [`near_clip_plane`] makes the amount of blur wrong.
-/// - It needs compute shaders. Without them, as on WebGL2, the plugin logs a warning and does
-///   nothing.
+/// - Subpixel highlights flicker, and blurring turns each of them into a flickering disc. To reduce
+///   this, add a [`MotionVectorPrepass`] and [`Msaa::Off`], which [`TemporalAntiAliasing`] also
+///   requires. The input of the effect is then accumulated over multiple frames.
+/// - The background behind a blurry foreground object isn't in the image, so it is guessed from the
+///   object's surroundings.
+/// - Transparent objects don't write depth, so they are blurred like whatever is behind them.
+/// - The output is opaque, so this can't be used on a camera that is composited over another one.
+/// - Cameras that share a render target, for example for split screen, also need [`Hdr`]. Without
+///   it, the image is tonemapped before it is blurred, which dims the bokeh of bright lights.
+/// - Custom projections and DLSS aren't supported. The amount of blur is incorrect with a
+///   [`sub_camera_view`] or an oblique [`near_clip_plane`].
+/// - This requires compute shaders, indirect draws and storage buffers in vertex shaders. On
+///   platforms without them, such as WebGL2, the plugin logs a warning and does nothing.
 ///
 /// [`Hdr`]: bevy::camera::Hdr
 /// [`sub_camera_view`]: Camera::sub_camera_view
@@ -99,8 +90,8 @@ pub struct DepthOfFieldPlugin;
 #[require(TonemappingPass)]
 #[doc(alias = "Bokeh")]
 pub struct DepthOfField {
-    /// The distance from the camera to what is in focus, in meters, along the direction it looks. 10 by
-    /// default.
+    /// The distance from the camera to what is in focus, in meters, along the direction it looks.
+    /// 10 by default.
     pub focal_distance: f32,
     /// The [f-number]. Lower blurs more. That of [`PhysicalCameraParameters`] by default.
     ///
@@ -116,49 +107,57 @@ pub struct DepthOfField {
     ///
     /// [image sensor]: https://en.wikipedia.org/wiki/Image_sensor_format
     pub sensor_height: f32,
-    /// Anything farther than this, in meters, is blurred as if it were at this distance. Infinity by
-    /// default. Useful to limit the blur of the sky.
+    /// Anything farther than this, in meters, is blurred as if it were at this distance. Infinity
+    /// by default. Useful to limit the blur of the sky.
     pub max_depth: f32,
-    /// The largest blur radius, as a fraction of the view's width. 0.025 by default, and 0.1 at most.
-    /// Larger costs more, and has more noise. 0 turns the effect off.
+    /// The largest blur radius, as a fraction of the view's width. 0.025 by default, and 0.1 at
+    /// most. Larger costs more, and has more noise. 0 turns the effect off.
     ///
     /// Bevy's `max_circle_of_confusion_diameter` is a diameter in pixels: twice this, times the
     /// width.
     pub max_blur: f32,
-    /// Samples per pixel of the image that is blurred, for each of the background and the foreground.
-    /// 32 by default, and 256 at most. More has less noise. 0 turns the effect off.
-    pub samples: u32,
-    /// Sides of the aperture, which out of focus lights take the shape of. 0 by default. Anything under
-    /// 3 is a circle.
-    pub blades: u32,
-    /// How far the aperture's blades bow outward, from 0, the default, for straight sides, to 1 for a
-    /// circle.
-    pub roundness: f32,
-    /// Turns the aperture, in radians, counterclockwise. At 0, the default, a corner points right in
-    /// what is beyond the focus, and left in what is nearer.
-    pub rotation: f32,
-    /// Set to true to forget the last frames, such as when the camera cuts to another view.
+    /// The maximum number of samples per pixel of the downsampled image, for the background and the
+    /// foreground each. Higher values are less noisy but slower.
     ///
-    /// It is set back to false at the start of the next frame.
+    /// Defaults to 32, and is limited to 256. 0 turns the effect off.
+    pub samples: u32,
+    /// The number of blades of the aperture, which determines the shape of out-of-focus lights.
+    ///
+    /// Defaults to 0. Values below 3 are a circle.
+    pub blades: u32,
+    /// How curved the blades of the aperture are, from 0.0 for straight sides to 1.0 for a circle.
+    ///
+    /// Defaults to 0.0.
+    pub roundness: f32,
+    /// The counterclockwise rotation of the aperture, in radians.
+    ///
+    /// Defaults to 0.0, where a corner points to the right behind the focal plane, and to the left
+    /// in front of it.
+    pub rotation: f32,
+    /// Set to true to discard the temporal history, for example after a camera cut.
+    ///
+    /// This is automatically set back to false at the start of the next frame.
     pub reset: bool,
-    /// The size of the image that is blurred. A quarter of the view's width and height by default.
+    /// The resolution that the blur is calculated at.
+    ///
+    /// Defaults to [`DepthOfFieldResolution::Quarter`].
     pub resolution: DepthOfFieldResolution,
 }
 
-/// The size of the image that [`DepthOfField`] blurs, next to the camera's.
+/// The resolution that [`DepthOfField`] calculates the blur at, relative to the camera's viewport.
 #[derive(Reflect, Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[reflect(Default, Clone, Debug, PartialEq)]
 pub enum DepthOfFieldResolution {
-    /// Half its width and height. Takes about 1.8 times as long, for finer detail in slight blurs.
+    /// Half of the width and height. This has finer detail in slightly blurry areas, but is slower.
     Half,
-    /// A quarter of its width and height.
+    /// A quarter of the width and height.
     #[default]
     Quarter,
 }
 
 impl DepthOfField {
-    /// The lens of a physical camera, with its f-number and sensor size. All other fields have their
-    /// default values.
+    /// The lens of a physical camera, with its f-number and sensor size. All other fields have
+    /// their default values.
     pub fn from_physical_camera(camera: &PhysicalCameraParameters) -> Self {
         Self {
             sensor_height: camera.sensor_height,
@@ -198,14 +197,13 @@ impl Plugin for DepthOfFieldPlugin {
         embedded_asset!(app, "draw_lights.wesl");
         embedded_asset!(app, "find_lights.wesl");
         embedded_asset!(app, "gather.wesl");
-        embedded_asset!(app, "coarse.wesl");
         embedded_asset!(app, "smooth_layers.wesl");
         embedded_asset!(app, "temporal_filter.wesl");
         app.add_plugins((
             ExtractComponentPlugin::<DepthOfField>::default(),
             UniformComponentPlugin::<DepthOfFieldUniform>::default(),
         ))
-        .add_systems(First, finish_reset);
+        .add_systems(First, clear_reset);
     }
 
     fn finish(&self, app: &mut App) {
@@ -221,7 +219,10 @@ impl Plugin for DepthOfFieldPlugin {
             .init_gpu_resource::<SpecializedRenderPipelines<DepthOfFieldPipelines>>()
             .add_systems(
                 RenderStartup,
-                (pipeline::init_pipelines, resources::remove_lost_resources),
+                (
+                    pipeline::init_pipelines,
+                    resources::remove_resources_of_lost_device,
+                ),
             )
             .add_systems(
                 Render,
@@ -238,10 +239,9 @@ impl Plugin for DepthOfFieldPlugin {
                         .in_set(RenderSystems::PrepareResources),
                 ),
             )
-            // Temporal antialiasing makes small bright things flicker, which would show in the whole
-            // disc each blurs into. Its depth is also of this frame, unlike the image after it.
-            // Motion blur and bloom are in the next set, `PostProcess`: things blur by their
-            // motion while the shutter is open, however sharp the lens made them.
+            // This runs before TAA, because small lights flicker in its output when they move, and
+            // blurring them would make entire discs flicker. Its output also doesn't match the
+            // depth texture, which has the jitter of the current frame.
             .add_systems(
                 Core3d,
                 depth_of_field
@@ -251,7 +251,6 @@ impl Plugin for DepthOfFieldPlugin {
     }
 }
 
-/// What the effect needs and the GPU doesn't have.
 fn missing_support(render_world: &World) -> Option<&'static str> {
     let adapter = render_world.resource::<RenderAdapter>();
     let flags = adapter.get_downlevel_capabilities().flags;
@@ -259,7 +258,7 @@ fn missing_support(render_world: &World) -> Option<&'static str> {
         .get_texture_format_features(TextureFormat::Rgba16Float)
         .allowed_usages
         .contains(TextureUsages::STORAGE_BINDING);
-    // The device's limits, unlike the adapter's, take `WGPU_SETTINGS_PRIO` into account.
+    // Use the limits of the device instead of the adapter, to respect `WGPU_SETTINGS_PRIO`.
     let limits = render_world.resource::<RenderDevice>().limits();
     if !flags.contains(DownlevelFlags::COMPUTE_SHADERS) {
         Some("compute shaders")
@@ -267,8 +266,8 @@ fn missing_support(render_world: &World) -> Option<&'static str> {
         Some("indirect draws")
     } else if !flags.contains(DownlevelFlags::VERTEX_STORAGE) {
         Some("storage buffers in vertex shaders")
-    } else if !storage_format || limits.max_storage_textures_per_shader_stage < 3 {
-        Some("three storage textures, and TextureFormat::Rgba16Float for them")
+    } else if !storage_format || limits.max_storage_textures_per_shader_stage < 2 {
+        Some("two TextureFormat::Rgba16Float storage textures")
     } else if limits.max_storage_buffers_per_shader_stage < 2 {
         Some("two storage buffers")
     } else {
@@ -276,8 +275,7 @@ fn missing_support(render_world: &World) -> Option<&'static str> {
     }
 }
 
-/// Sets [`DepthOfField::reset`] back, once a frame was rendered with it.
-fn finish_reset(mut cameras: Query<&mut DepthOfField>) {
+fn clear_reset(mut cameras: Query<&mut DepthOfField>) {
     for mut settings in &mut cameras {
         if settings.reset {
             settings.reset = false;

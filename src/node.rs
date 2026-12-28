@@ -15,13 +15,12 @@ use bevy::{
 };
 
 use crate::{
-    pipeline::{CompositePipelineIds, DepthOfFieldPipelines, DownsampleKind},
-    resources::{DepthOfFieldHistory, DepthOfFieldLights, DepthOfFieldTextures, LayerTextures},
+    pipeline::{CompositePipelineIds, DepthOfFieldPipelines},
+    resources::{
+        DepthOfFieldHistory, DepthOfFieldLights, DepthOfFieldTextures, LayerTextures, TILE_SIZE,
+    },
     uniform::DepthOfFieldUniform,
 };
-
-/// The size of the workgroups of `dilate.wesl`.
-const DILATE_WORKGROUP_SIZE: u32 = 8;
 
 fn attachment(view: &TextureView) -> Option<RenderPassColorAttachment<'_>> {
     Some(RenderPassColorAttachment {
@@ -37,9 +36,7 @@ fn layer_attachments(layers: &LayerTextures) -> [Option<RenderPassColorAttachmen
         .map(|texture| attachment(&texture.default_view))
 }
 
-/// Draws the depth of field of one view, in [`Core3dSystems::EarlyPostProcess`].
-///
-/// Public so that other passes can be ordered before or after it.
+/// Renders the depth of field effect for a view, in [`Core3dSystems::EarlyPostProcess`].
 ///
 /// [`Core3dSystems::EarlyPostProcess`]: bevy::core_pipeline::schedule::Core3dSystems::EarlyPostProcess
 pub fn depth_of_field(
@@ -75,21 +72,12 @@ pub fn depth_of_field(
     let multisampled = *msaa != Msaa::Off;
     let temporal =
         history.and_then(|(history, prepass)| Some((history, prepass.motion_vectors_view()?)));
-    let downsample_kind = if multisampled {
-        DownsampleKind::Multisampled
-    } else if temporal.is_some() {
-        DownsampleKind::WithMotion
-    } else {
-        DownsampleKind::Plain
-    };
-    let (downsample_layout, downsample_id) = pipelines.downsample(downsample_kind);
+    let (downsample_layout, downsample_id) = pipelines.downsample(multisampled);
     let (
         Some(downsample),
         Some(dilate),
         Some(temporal_filter),
         Some(find_lights),
-        Some(coarse),
-        Some(coarse_gather),
         Some(gather),
         Some(smooth_layers),
         Some(draw_lights),
@@ -101,8 +89,6 @@ pub fn depth_of_field(
         pipeline_cache.get_compute_pipeline(pipelines.dilate),
         pipeline_cache.get_compute_pipeline(pipelines.temporal_filter),
         pipeline_cache.get_compute_pipeline(pipelines.find_lights),
-        pipeline_cache.get_compute_pipeline(pipelines.coarse),
-        pipeline_cache.get_render_pipeline(pipelines.coarse_gather),
         pipeline_cache.get_render_pipeline(pipelines.gather),
         pipeline_cache.get_render_pipeline(pipelines.smooth_layers),
         pipeline_cache.get_render_pipeline(composite_ids.draw_lights),
@@ -118,55 +104,39 @@ pub fn depth_of_field(
     let layout = |descriptor| pipeline_cache.get_bind_group_layout(descriptor);
     let settings_offset = [uniform_index.index()];
     let post_process = target.post_process_write();
-    let small_image = &textures.small_image.default_view;
+    let downsampled_image = &textures.downsampled_image.default_view;
     let image_without_lights = &textures.image_without_lights.default_view;
     let tiles = &textures.tiles.default_view;
     let dilated_tiles = &textures.dilated_tiles.default_view;
     let layers = &textures.layers;
     let smoothed_layers = &textures.smoothed_layers;
 
-    let downsample_entries = BindGroupEntries::sequential((
-        settings.clone(),
-        post_process.source,
-        depth,
-        small_image,
-        tiles,
-    ));
-    let mut downsample_entries = downsample_entries.to_vec();
-    downsample_entries.extend_from_slice(&BindGroupEntries::with_indices(((
-        7,
-        &pipelines.linear_sampler,
-    ),)));
-    if !multisampled {
-        downsample_entries.extend_from_slice(&BindGroupEntries::with_indices(((
-            8,
-            &pipelines.nearest_sampler,
-        ),)));
-    }
-    if let Some((history, motion_vectors)) = temporal {
-        downsample_entries.extend_from_slice(&BindGroupEntries::with_indices((
-            (5, motion_vectors),
-            (6, &history.small_motion),
-        )));
-    }
     let downsample_group = device.create_bind_group(
         "dof_downsample",
         &layout(downsample_layout),
-        &downsample_entries,
+        &BindGroupEntries::sequential((
+            settings.clone(),
+            post_process.source,
+            depth,
+            downsampled_image,
+            tiles,
+            &pipelines.linear_sampler,
+            &pipelines.nearest_sampler,
+        )),
     );
     let dilate_group = device.create_bind_group(
         "dof_dilate",
         &layout(&pipelines.dilate_layout),
         &BindGroupEntries::sequential((settings.clone(), tiles, dilated_tiles)),
     );
-    let filtered = temporal.map(|(history, _)| {
+    let filtered = temporal.map(|(history, motion_vectors)| {
         let group = device.create_bind_group(
             "dof_temporal_filter",
             &layout(&pipelines.temporal_filter_layout),
             &BindGroupEntries::sequential((
                 settings.clone(),
-                &history.small_motion,
-                small_image,
+                motion_vectors,
+                downsampled_image,
                 history.last(),
                 &pipelines.linear_sampler,
                 &history.filtered_image,
@@ -175,7 +145,9 @@ pub fn depth_of_field(
         );
         (group, &history.filtered_image)
     });
-    let filtered_image = filtered.as_ref().map_or(small_image, |(_, image)| *image);
+    let filtered_image = filtered
+        .as_ref()
+        .map_or(downsampled_image, |(_, image)| *image);
     let find_lights_group = device.create_bind_group(
         "dof_find_lights",
         &layout(&pipelines.find_lights_layout),
@@ -187,29 +159,10 @@ pub fn depth_of_field(
             settings.clone(),
         )),
     );
-    let coarse_image = &textures.coarse_image.default_view;
-    let coarse_group = device.create_bind_group(
-        "dof_coarse",
-        &layout(&pipelines.coarse_layout),
-        &BindGroupEntries::sequential((image_without_lights, coarse_image)),
-    );
-    let coarse_gather_group = device.create_bind_group(
-        "dof_coarse_gather",
-        &layout(&pipelines.coarse_gather_layout),
-        &BindGroupEntries::sequential((settings.clone(), coarse_image, dilated_tiles)),
-    );
     let gather_group = device.create_bind_group(
         "dof_gather",
         &layout(&pipelines.gather_layout),
-        &BindGroupEntries::sequential((
-            settings.clone(),
-            image_without_lights,
-            dilated_tiles,
-            &textures.coarse_layers[0].default_view,
-            &textures.coarse_layers[1].default_view,
-            &textures.coarse_layers[2].default_view,
-            &pipelines.linear_sampler,
-        )),
+        &BindGroupEntries::sequential((settings.clone(), image_without_lights, dilated_tiles)),
     );
     let smooth_layers_group = device.create_bind_group(
         "dof_smooth_layers",
@@ -232,27 +185,20 @@ pub fn depth_of_field(
             lights.lights.as_entire_binding(),
         )),
     );
-    let composite_entries = BindGroupEntries::sequential((
-        settings,
-        post_process.source,
-        depth,
-        dilated_tiles,
-        &smoothed_layers.background.default_view,
-        &smoothed_layers.foreground.default_view,
-        &smoothed_layers.guessed.default_view,
-        &pipelines.linear_sampler,
-    ));
-    let mut composite_entries = composite_entries.to_vec();
-    if !multisampled {
-        composite_entries.extend_from_slice(&BindGroupEntries::with_indices(((
-            8,
-            &pipelines.nearest_sampler,
-        ),)));
-    }
     let composite_group = device.create_bind_group(
         "dof_composite",
         &layout(pipelines.composite_layout(multisampled)),
-        &composite_entries,
+        &BindGroupEntries::sequential((
+            settings,
+            post_process.source,
+            depth,
+            dilated_tiles,
+            &smoothed_layers.background.default_view,
+            &smoothed_layers.foreground.default_view,
+            &smoothed_layers.guessed.default_view,
+            &pipelines.linear_sampler,
+            &pipelines.nearest_sampler,
+        )),
     );
 
     let diagnostics = ctx.diagnostic_recorder();
@@ -260,9 +206,8 @@ pub fn depth_of_field(
     let time_span = diagnostics.time_span(ctx.command_encoder(), "depth_of_field");
 
     {
-        // A workgroup of all but `dilate.wesl` is a tile.
         let tile_count = uniform.tile_count();
-        let dilate_count = tile_count.map(|n| n.div_ceil(DILATE_WORKGROUP_SIZE));
+        let dilate_count = tile_count.map(|n| n.div_ceil(TILE_SIZE));
         let mut pass = ctx
             .command_encoder()
             .begin_compute_pass(&ComputePassDescriptor {
@@ -283,23 +228,6 @@ pub fn depth_of_field(
         pass.set_pipeline(find_lights);
         pass.set_bind_group(0, &find_lights_group, &settings_offset);
         pass.dispatch_workgroups(tile_count.x, tile_count.y, 1);
-        // Its workgroups are as large as a tile, of an image half as large.
-        let coarse_count = tile_count.map(|n| n.div_ceil(2));
-        pass.set_pipeline(coarse);
-        pass.set_bind_group(0, &coarse_group, &[]);
-        pass.dispatch_workgroups(coarse_count.x, coarse_count.y, 1);
-    }
-
-    {
-        let targets = [0, 1, 2].map(|i| attachment(&textures.coarse_layers[i].default_view));
-        let mut pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
-            label: Some("dof_coarse_gather"),
-            color_attachments: &targets,
-            ..default()
-        });
-        pass.set_render_pipeline(coarse_gather);
-        pass.set_bind_group(0, &coarse_gather_group, &settings_offset);
-        pass.draw(0..3, 0..1);
     }
 
     {
