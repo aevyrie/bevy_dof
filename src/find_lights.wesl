@@ -53,6 +53,7 @@ struct LightSums {
     weighted: vec4<f32>,
 }
 
+var<workgroup> light_pixels: atomic<u32>;
 var<workgroup> pixels: array<LightPixel, TILE_PIXELS>;
 /// The brightest neighbor of each pixel. `merge_pixels` replaces it with the pixel whose disc it is
 /// merged into.
@@ -141,6 +142,11 @@ fn find_lights(
     @builtin(global_invocation_id) id: vec3<u32>,
     @builtin(local_invocation_index) index: u32,
 ) {
+    // Bevy doesn't initialize workgroup memory by default.
+    if index == 0u {
+        atomicStore(&light_pixels, 0u);
+    }
+    workgroupBarrier();
     let size = vec2<i32>(textureDimensions(downsampled_image));
     let pixel = vec2<i32>(id.xy);
     let is_inside = all(pixel < size);
@@ -170,24 +176,29 @@ fn find_lights(
         share *= smoothstep(VISIBLE_DISC_BRIGHTNESS.x, VISIBLE_DISC_BRIGHTNESS.y, disc_brightness);
         if share > 0.0 {
             light = excess * share;
+            atomicAdd(&light_pixels, 1u);
             extent = light_extent(pixel, size, around);
         }
     }
-    pixels[index] = LightPixel(light, luminance(light), extent.xy, extent.z, center.a);
-    // Bevy doesn't initialize workgroup memory by default.
-    sums[index] = LightSums(vec3(0.0), vec4(0.0));
-    workgroupBarrier();
-    peaks[index] = brightest_neighbor(index);
-    workgroupBarrier();
-    if index == 0u {
-        merge_pixels();
-        store_lights(pixel);
-    }
-    workgroupBarrier();
-    if is_inside {
+    var kept = center.rgb;
+    // Most tiles have no lights.
+    if workgroupUniformLoad(&light_pixels) > 0u {
+        pixels[index] = LightPixel(light, luminance(light), extent.xy, extent.z, center.a);
+        sums[index] = LightSums(vec3(0.0), vec4(0.0));
+        workgroupBarrier();
+        peaks[index] = brightest_neighbor(index);
+        workgroupBarrier();
+        if index == 0u {
+            merge_pixels();
+            store_lights(pixel);
+        }
+        workgroupBarrier();
         // Lights that don't fit into the buffer remain in the image.
-        let is_drawn = pixels[peaks[index]].brightness == 0.0;
-        let kept = select(center.rgb, center.rgb - light, is_drawn);
+        if pixels[peaks[index]].brightness == 0.0 {
+            kept -= light;
+        }
+    }
+    if is_inside {
         textureStore(image_without_lights, pixel, vec4(kept, center.a));
     }
 }
