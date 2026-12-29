@@ -97,6 +97,12 @@ fn foreground_only_weight(settings: DepthOfField, radius: f32) -> f32 {
     return foreground_layer_weight(settings, radius + min_layer_radius(settings));
 }
 
+/// One sample for each pixel that the blur covers, plus 8. With 1 instead of 8, the error compared
+/// to a reference is 5% higher at f/4.
+fn sample_count(settings: DepthOfField, radius: f32) -> u32 {
+    return min(settings.samples, u32(8.0 + PI * radius * radius));
+}
+
 fn disc_coverage(radius: f32, distance: f32) -> f32 {
     return saturate(radius - distance + 0.5);
 }
