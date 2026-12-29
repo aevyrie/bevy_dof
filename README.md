@@ -62,8 +62,8 @@ six blades and is compared to a ground truth with the same shape.
 
 | Scene | This crate | Worst | Half resolution | Worst | Bevy (bokeh) | Worst |
 |---|---|---|---|---|---|---|
-| `portrait` | 4.2 | 10.7 | 3.2 | 8.6 | 7.8 | 22.3 |
-| `portrait`, with TAA | 4.2 | 10.8 | 3.3 | 8.9 | 7.4 | 21.3 |
+| `portrait` | 4.2 | 10.8 | 3.2 | 8.7 | 7.8 | 22.3 |
+| `portrait`, with TAA | 4.2 | 10.9 | 3.3 | 8.9 | 7.4 | 21.3 |
 | `night` | 5.0 | 15.4 | 3.1 | 9.6 | 11.6 | 36.3 |
 
 ## Limitations

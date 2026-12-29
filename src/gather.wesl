@@ -12,7 +12,7 @@ import package::layers::Layers;
 import package::utils::{
     DepthOfField, GOLDEN_ANGLE, MIN_BILINEAR_RADIUS, SMOOTHING_FADE_RADII, TILE_SIZE,
     aperture_edge_distance, disc_coverage, foreground_layer_weight, foreground_only_weight,
-    min_layer_radius,
+    min_layer_radius, sample_count,
 };
 
 @group(0) @binding(0) var<uniform> settings: DepthOfField;
@@ -30,17 +30,11 @@ fn nearest_object_weight(blur_radius: f32, largest: f32) -> f32 {
     return step(0.6 * largest, blur_radius);
 }
 
-/// One sample for each pixel that the blur covers, plus 8. With 1 instead of 8, the error compared
-/// to a reference is 5% higher at f/4.
-fn sample_count(radius: f32) -> u32 {
-    return min(settings.samples, u32(8.0 + PI * radius * radius));
-}
-
 fn guess_background(position: vec2<f32>, object_radius: f32, noise: f32) -> vec3<f32> {
     let fallback = vec4(load_clamped(position).rgb, 1.0) * 1e-9;
     var sum = fallback;
     // More samples don't reduce the error of the guess.
-    let samples = max(sample_count(object_radius) / 2u, 1u);
+    let samples = max(sample_count(settings, object_radius) / 2u, 1u);
     for (var i = 0u; i < samples; i++) {
         let angle = f32(i) * GOLDEN_ANGLE + noise * PI_2;
         let distance = (f32(i) + noise) / f32(samples) * object_radius;
@@ -48,8 +42,10 @@ fn guess_background(position: vec2<f32>, object_radius: f32, noise: f32) -> vec3
         let s = load_clamped(position + offset);
         // Without the falloff, the guess isn't continuous at the silhouette. Without its square,
         // the error compared to a reference is up to 4% higher. The factor of `distance`
-        // compensates for the density of the samples, which is higher close to the center.
-        let falloff = max(distance * distance, 1e-3);
+        // compensates for the density of the samples, which is higher close to the center. Without
+        // the blur radius of the sample, the guess is sharp next to a blurry background. With a
+        // factor of 1.0 instead of 0.1, the error is up to 6% higher.
+        let falloff = max(distance * distance, max(0.1 * s.a * abs(s.a), 1e-3));
         let weight = distance / (falloff * falloff);
         sum += vec4(s.rgb, 1.0) * weight * (1.0 - nearest_object_weight(-s.a, object_radius));
     }
@@ -82,7 +78,7 @@ fn aperture_point(i: u32, samples: u32, noise: f32) -> AperturePoint {
 
 fn gather_background(position: vec2<f32>, center: vec4<f32>, noise: f32) -> vec3<f32> {
     var sum = vec4(center.rgb, 1.0) / (center.a * center.a);
-    let samples = sample_count(center.a);
+    let samples = sample_count(settings, center.a);
     let is_bilinear = center.a >= MIN_BILINEAR_RADIUS;
     let upsampling_variance = select(B_SPLINE_VARIANCE, BILINEAR_VARIANCE, is_bilinear);
     let reach = without_resampling(center.a, upsampling_variance);
@@ -112,7 +108,7 @@ fn gather_foreground(position: vec2<f32>, largest: f32, noise: f32) -> Foregroun
     // soft edge of `disc_coverage`, and what is behind them shows through.
     let reach = without_resampling(largest, B_SPLINE_VARIANCE) + 0.5;
     var out: Foreground;
-    let samples = sample_count(reach);
+    let samples = sample_count(settings, reach);
     for (var i = 0u; i < samples; i++) {
         let point = aperture_point(i, samples, noise);
         let s = load_clamped(position + point.offset * reach);

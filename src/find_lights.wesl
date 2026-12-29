@@ -5,7 +5,7 @@
 
 import bevy_render::maths::PI;
 import package::utils::{
-    DepthOfField, LIGHT_CONTRAST, MIN_BRIGHTNESS, MIN_FULL_SIZE_RADIUS, luminance,
+    DepthOfField, LIGHT_CONTRAST, MIN_BRIGHTNESS, MIN_FULL_SIZE_RADIUS, luminance, sample_count,
 };
 import package::light::Light;
 
@@ -23,9 +23,10 @@ struct DrawArguments {
 @group(0) @binding(3) var<storage, read_write> draw_arguments: DrawArguments;
 @group(0) @binding(4) var<uniform> settings: DepthOfField;
 
-/// The noise of fainter discs isn't visible, but in a daylight scene, there are enough of them to
-/// cover the screen more than once, which takes 0.18 ms at 1440p on an Apple M5.
-const VISIBLE_DISC_BRIGHTNESS: vec2<f32> = vec2(0.01, 0.03);
+/// The brightness of a single sample of a light in `gather`. The noise of fainter lights isn't
+/// visible, but in a daylight scene, there are enough of them for their discs to cover the screen
+/// more than once.
+const VISIBLE_SAMPLE_BRIGHTNESS: vec2<f32> = vec2(0.01, 0.03);
 
 struct LightExtent {
     center: vec2<f32>,
@@ -78,8 +79,8 @@ fn find_lights(@builtin(global_invocation_id) id: vec3<u32>) {
         let excess = max(center.rgb - around, vec3(0.0));
         let contrast = luminance(excess) / max(luminance(around), MIN_BRIGHTNESS);
         var share = smoothstep(LIGHT_CONTRAST.x, LIGHT_CONTRAST.y, contrast);
-        let disc_brightness = luminance(excess) * share / (PI * center.a * center.a);
-        share *= smoothstep(VISIBLE_DISC_BRIGHTNESS.x, VISIBLE_DISC_BRIGHTNESS.y, disc_brightness);
+        let sample_brightness = luminance(excess) * share / f32(sample_count(settings, center.a));
+        share *= smoothstep(VISIBLE_SAMPLE_BRIGHTNESS.x, VISIBLE_SAMPLE_BRIGHTNESS.y, sample_brightness);
         if share > 0.0 {
             let index = atomicAdd(&draw_arguments.instance_count, 1u);
             if index < arrayLength(&lights) {
